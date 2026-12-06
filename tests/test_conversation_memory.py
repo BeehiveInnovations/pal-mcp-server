@@ -19,7 +19,10 @@ from utils.conversation_memory import (
     add_turn,
     build_conversation_history,
     create_thread,
+    get_storage,
     get_thread,
+    get_thread_cli_session,
+    set_thread_cli_session,
 )
 
 
@@ -769,6 +772,66 @@ class TestConversationFlow:
                 # Both files fit within limit
                 assert small_file in history
                 assert large_file in history
+
+
+def test_fresh_session_not_persisted_in_initial_context():
+    """fresh_session is a per-call switch and must not leak into later turns.
+
+    Otherwise a single ``fresh_session=true`` call would be replayed into every
+    follow-up of that thread, permanently preventing native session resumption.
+    """
+    thread_id = create_thread(
+        "clink",
+        {"prompt": "Review", "cli_name": "claude", "fresh_session": True, "continuation_id": "abc"},
+    )
+
+    context = get_thread(thread_id)
+    assert context is not None
+    assert "fresh_session" not in context.initial_context
+    assert "continuation_id" not in context.initial_context
+    assert context.initial_context["cli_name"] == "claude"
+
+
+def test_cli_session_resumable_with_single_new_user_turn():
+    """A native session stays resumable while only this turn's user input was added."""
+    thread_id = create_thread("clink", {"prompt": "Initial review", "cli_name": "claude"})
+    add_turn(thread_id, "user", "Initial review")
+    add_turn(thread_id, "assistant", "Initial answer")
+
+    assert set_thread_cli_session(thread_id, "claude:codereviewer", "sess-1") is True
+    # reconstruct_thread_context records the new user input before the tool runs.
+    add_turn(thread_id, "user", "Follow-up question")
+
+    assert get_thread_cli_session(thread_id, "claude:codereviewer") == "sess-1"
+
+
+def test_cli_session_not_resumed_when_other_tool_turns_interleaved():
+    """Turns recorded by another tool are invisible to the native CLI session."""
+    thread_id = create_thread("clink", {"prompt": "Initial review", "cli_name": "claude"})
+    add_turn(thread_id, "user", "Initial review")
+    add_turn(thread_id, "assistant", "Initial answer")
+    assert set_thread_cli_session(thread_id, "claude:codereviewer", "sess-1") is True
+
+    # clink -> chat -> clink: the chat exchange never reached the Claude session.
+    add_turn(thread_id, "user", "Ask chat instead", tool_name="chat")
+    add_turn(thread_id, "assistant", "Chat answer", tool_name="chat")
+    add_turn(thread_id, "user", "Back to clink")
+
+    assert get_thread_cli_session(thread_id, "claude:codereviewer") is None
+
+
+def test_cli_session_requires_turn_marker():
+    """A binding without a turn marker cannot be proven to cover the thread."""
+    thread_id = create_thread("clink", {"prompt": "Initial review", "cli_name": "claude"})
+    add_turn(thread_id, "user", "Initial review")
+    assert set_thread_cli_session(thread_id, "claude:codereviewer", "sess-1") is True
+
+    context = get_thread(thread_id)
+    assert context is not None
+    context.cli_session_turn_counts.pop("claude:codereviewer", None)
+    get_storage().setex(f"thread:{thread_id}", CONVERSATION_TIMEOUT_SECONDS, context.model_dump_json())
+
+    assert get_thread_cli_session(thread_id, "claude:codereviewer") is None
 
 
 if __name__ == "__main__":

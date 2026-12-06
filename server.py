@@ -1239,8 +1239,13 @@ async def reconstruct_thread_context(arguments: dict[str, Any]) -> dict[str, Any
     enhanced_arguments["prompt"] = enhanced_prompt
     # Store the original user prompt separately for size validation
     enhanced_arguments["_original_user_prompt"] = original_prompt
+    # Preserve the raw, history-free user input so tools backed by a native CLI
+    # session (e.g. clink + claude --resume) can forward only the new turn instead
+    # of re-sending the entire reconstructed history.
+    enhanced_arguments["_raw_prompt"] = original_prompt
     logger.debug("[CONVERSATION_DEBUG] Storing enhanced prompt in 'prompt' field")
     logger.debug("[CONVERSATION_DEBUG] Storing original user prompt in '_original_user_prompt' field")
+    logger.debug("[CONVERSATION_DEBUG] Storing raw history-free prompt in '_raw_prompt' field")
 
     # Calculate remaining token budget based on current model
     # (model_context was already created above for history building)
@@ -1263,7 +1268,12 @@ async def reconstruct_thread_context(arguments: dict[str, Any]) -> dict[str, Any
     if context.initial_context:
         logger.debug(f"[CONVERSATION_DEBUG] Merging initial context with {len(context.initial_context)} parameters")
         for key, value in context.initial_context.items():
-            if key not in enhanced_arguments and key not in ["temperature", "thinking_mode", "model"]:
+            if key not in enhanced_arguments and key not in [
+                "temperature",
+                "thinking_mode",
+                "model",
+                "fresh_session",
+            ]:
                 enhanced_arguments[key] = value
                 logger.debug(f"[CONVERSATION_DEBUG] Merged initial context param: {key}")
 

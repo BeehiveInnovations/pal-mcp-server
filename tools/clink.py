@@ -50,6 +50,14 @@ class CLinkRequest(BaseModel):
         default=None,
         description=COMMON_FIELD_DESCRIPTIONS["continuation_id"],
     )
+    fresh_session: bool = Field(
+        default=False,
+        description=(
+            "When true, forces a brand-new CLI session for this turn even if the continuation_id "
+            "is bound to a resumable native CLI session. Omit continuation_id entirely to start a "
+            "brand-new conversation thread as well."
+        ),
+    )
 
 
 class CLinkTool(SimpleTool):
@@ -143,6 +151,14 @@ class CLinkTool(SimpleTool):
             "absolute_file_paths": SchemaBuilder.SIMPLE_FIELD_SCHEMAS["absolute_file_paths"],
             "images": SchemaBuilder.COMMON_FIELD_SCHEMAS["images"],
             "continuation_id": SchemaBuilder.COMMON_FIELD_SCHEMAS["continuation_id"],
+            "fresh_session": {
+                "type": "boolean",
+                "default": False,
+                "description": (
+                    "Force a brand-new CLI session even when continuation_id could resume an existing "
+                    "native CLI session (fresh_session=true)."
+                ),
+            },
         }
 
         schema = {
@@ -192,6 +208,17 @@ class CLinkTool(SimpleTool):
         system_prompt_text = role_config.prompt_path.read_text(encoding="utf-8")
         include_system_prompt = not self._use_external_system_prompt(client_config)
 
+        # A prompt.txt in the request carries the real instructions while `prompt` may
+        # only be a short pointer. Remember its contents before _prepare_prompt_for_role
+        # consumes it (that path removes the file from the request).
+        prompt_file_content: str | None = None
+        if absolute_file_paths:
+            try:
+                prompt_file_content, _ = self.handle_prompt_file(absolute_file_paths)
+            except Exception:
+                logger.debug("Failed to read prompt.txt for clink resume", exc_info=True)
+                prompt_file_content = None
+
         try:
             prompt_text = await self._prepare_prompt_for_role(
                 request,
@@ -203,15 +230,72 @@ class CLinkTool(SimpleTool):
             logger.exception("Failed to prepare clink prompt")
             self._raise_tool_error(f"Failed to prepare prompt: {exc}")
 
+        # prompt.txt was consumed above; keep the rest of the files for reference rendering.
+        remaining_files = self.get_request_files(request)
+
         agent = create_agent(client_config)
+
+        session_key = self._cli_session_key(client_config, role_config)
+        native_resume_supported = self._supports_native_resume(client_config)
+        resume_session_id: str | None = None
+        resume_prompt_text: str | None = None
+
+        if continuation_id and native_resume_supported and not request.fresh_session:
+            resume_session_id = self._lookup_resume_session(continuation_id, session_key)
+            if resume_session_id:
+                raw_prompt = self._extract_incremental_prompt(
+                    arguments,
+                    request,
+                    prompt_file_content=prompt_file_content,
+                )
+                if raw_prompt:
+                    resume_prompt_text = self._prepare_resume_prompt(raw_prompt, remaining_files)
+                else:
+                    # No clean incremental prompt available: fall back to the classic
+                    # full-history request rather than replaying history twice.
+                    logger.debug(
+                        "Clink resume skipped for %s: no incremental prompt available (thread %s)",
+                        client_config.name,
+                        continuation_id,
+                    )
+                    resume_session_id = None
+
+        session_resumed = False
         try:
-            result = await agent.run(
-                role=role_config,
-                prompt=prompt_text,
-                system_prompt=system_prompt_text if system_prompt_text.strip() else None,
-                files=absolute_file_paths,
-                images=images,
-            )
+            if resume_session_id and resume_prompt_text is not None:
+                try:
+                    result = await agent.run(
+                        role=role_config,
+                        prompt=resume_prompt_text,
+                        system_prompt=None,
+                        files=remaining_files,
+                        images=images,
+                        resume_session_id=resume_session_id,
+                    )
+                    session_resumed = True
+                except CLIAgentError as resume_exc:
+                    logger.warning(
+                        "Clink failed to resume %s session %s (%s); retrying with a fresh session and full history",
+                        client_config.name,
+                        resume_session_id,
+                        resume_exc,
+                    )
+                    result = await agent.run(
+                        role=role_config,
+                        prompt=prompt_text,
+                        system_prompt=system_prompt_text if system_prompt_text.strip() else None,
+                        files=absolute_file_paths,
+                        images=images,
+                    )
+                    session_resumed = False
+            else:
+                result = await agent.run(
+                    role=role_config,
+                    prompt=prompt_text,
+                    system_prompt=system_prompt_text if system_prompt_text.strip() else None,
+                    files=absolute_file_paths,
+                    images=images,
+                )
         except CLIAgentError as exc:
             metadata = self._build_error_metadata(client_config, exc)
             self._raise_tool_error(
@@ -220,6 +304,7 @@ class CLinkTool(SimpleTool):
             )
 
         metadata = self._build_success_metadata(client_config, role_config, result)
+        metadata["session_resumed"] = session_resumed
         metadata = self._prune_metadata(metadata, client_config, reason="normal")
 
         content, metadata = self._apply_output_limit(
@@ -256,7 +341,112 @@ class CLinkTool(SimpleTool):
                 metadata=metadata,
             )
 
+        self._bind_cli_session(
+            client=client_config,
+            role=role_config,
+            native_resume_supported=native_resume_supported,
+            continuation_id=continuation_id,
+            continuation_offer=continuation_offer,
+            session_key=session_key,
+            result=result,
+        )
+
         return [TextContent(type="text", text=tool_output.model_dump_json())]
+
+    # ------------------------------------------------------------------
+    # Native CLI session reuse helpers
+    # ------------------------------------------------------------------
+
+    def _supports_native_resume(self, client: ResolvedCLIClient) -> bool:
+        """Whether the CLI can resume its own session id (currently Claude only)."""
+        runner_name = (client.runner or client.name or "").lower()
+        return runner_name == "claude"
+
+    def _cli_session_key(self, client: ResolvedCLIClient, role: ResolvedCLIRole) -> str:
+        """Key isolating native sessions per CLI client and role."""
+        return f"{client.name}:{role.name}"
+
+    def _lookup_resume_session(self, thread_id: str, session_key: str) -> str | None:
+        try:
+            from utils.conversation_memory import get_thread_cli_session
+
+            return get_thread_cli_session(thread_id, session_key)
+        except Exception:
+            logger.debug("Failed to look up CLI session for thread %s", thread_id, exc_info=True)
+            return None
+
+    def _extract_incremental_prompt(
+        self,
+        arguments: dict[str, Any],
+        request: CLinkRequest,
+        *,
+        prompt_file_content: str | None = None,
+    ) -> str | None:
+        """Return the current turn's prompt only, without reconstructed history.
+
+        A prompt.txt file holds the effective request while the ``prompt`` field may be
+        a short pointer to it, so its contents win when present.
+        """
+        if prompt_file_content and prompt_file_content.strip():
+            return prompt_file_content.strip()
+
+        raw_prompt = arguments.get("_raw_prompt")
+        if isinstance(raw_prompt, str) and raw_prompt.strip():
+            return raw_prompt.strip()
+
+        prompt = request.prompt or ""
+        if "=== CONVERSATION HISTORY ===" in prompt:
+            # History was injected but the original input is unavailable: refuse to
+            # resume with a duplicated history prompt.
+            return None
+        return prompt.strip() or None
+
+    def _prepare_resume_prompt(self, raw_prompt: str, files: list[str]) -> str:
+        """Assemble a minimal prompt for a resumed native CLI session."""
+        sections: list[str] = [raw_prompt.strip()]
+        file_section = self._format_file_references(files)
+        if file_section:
+            sections.append("=== FILE REFERENCES ===\n" + file_section)
+        return "\n\n".join(section for section in sections if section)
+
+    def _bind_cli_session(
+        self,
+        *,
+        client: ResolvedCLIClient,
+        role: ResolvedCLIRole,
+        native_resume_supported: bool,
+        continuation_id: str | None,
+        continuation_offer: dict[str, Any] | None,
+        session_key: str,
+        result: AgentOutput,
+    ) -> None:
+        """Persist the CLI-reported session id for later native resumption."""
+        if not native_resume_supported:
+            return
+
+        active_thread_id = continuation_id or (
+            continuation_offer.get("continuation_id") if continuation_offer else None
+        )
+        if not active_thread_id:
+            return
+
+        new_session_id = result.parsed.metadata.get("session_id")
+        if not isinstance(new_session_id, str) or not new_session_id:
+            return
+
+        try:
+            from utils.conversation_memory import set_thread_cli_session
+
+            if set_thread_cli_session(active_thread_id, session_key, new_session_id):
+                logger.debug(
+                    "Bound %s session %s to thread %s (%s)",
+                    client.name,
+                    new_session_id,
+                    active_thread_id,
+                    session_key,
+                )
+        except Exception:
+            logger.debug("Failed to bind CLI session for thread %s", active_thread_id, exc_info=True)
 
     async def prepare_prompt(self, request) -> str:
         client_config = self._registry.get_client(request.cli_name)

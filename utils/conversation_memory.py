@@ -110,7 +110,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from utils.env import get_env
 
@@ -194,6 +194,14 @@ class ThreadContext(BaseModel):
         tool_name: Name of the tool that initiated this thread
         turns: List of all conversation turns in chronological order
         initial_context: Original request data that started the conversation
+        cli_sessions: Mapping of CLI session keys to native CLI session IDs
+            (e.g. {"claude:codereviewer": "<claude session uuid>"}). Used by
+            clink to resume the underlying CLI session instead of rebuilding
+            the full prompt on every follow-up turn.
+        cli_session_turn_counts: Number of recorded turns at the moment each CLI
+            session was bound (e.g. {"claude:codereviewer": 2}). Used to detect
+            turns recorded by other tools in between, which the native CLI
+            session has never seen.
     """
 
     thread_id: str
@@ -203,6 +211,8 @@ class ThreadContext(BaseModel):
     tool_name: str  # Tool that created this thread (preserved for attribution)
     turns: list[ConversationTurn]
     initial_context: dict[str, Any]  # Original request parameters
+    cli_sessions: dict[str, str] = Field(default_factory=dict)  # Native CLI session IDs by key
+    cli_session_turn_counts: dict[str, int] = Field(default_factory=dict)  # Turns recorded at binding time
 
 
 def get_storage():
@@ -246,7 +256,7 @@ def create_thread(tool_name: str, initial_request: dict[str, Any], parent_thread
     filtered_context = {
         k: v
         for k, v in initial_request.items()
-        if k not in ["temperature", "thinking_mode", "model", "continuation_id"]
+        if k not in ["temperature", "thinking_mode", "model", "continuation_id", "fresh_session"]
     }
 
     context = ThreadContext(
@@ -385,6 +395,90 @@ def add_turn(
         return True
     except Exception as e:
         logger.debug(f"[FLOW] Failed to save turn to storage: {type(e).__name__}")
+        return False
+
+
+def get_thread_cli_session(thread_id: str, session_key: str) -> Optional[str]:
+    """Return the native CLI session ID bound to a thread/session key, if any.
+
+    A native CLI session only knows the turns that existed when it was bound. If
+    other tools recorded turns in between (e.g. clink -> chat -> clink), resuming
+    would silently drop them, so the binding is treated as unusable and the caller
+    falls back to rebuilding the full conversation context.
+
+    Args:
+        thread_id: UUID of the conversation thread
+        session_key: Key identifying the CLI client + role (e.g. "claude:codereviewer")
+
+    Returns:
+        str | None: The stored native session ID, or None when unavailable or stale
+    """
+    if not thread_id or not session_key:
+        return None
+
+    context = get_thread(thread_id)
+    if not context:
+        return None
+
+    session_id = context.cli_sessions.get(session_key)
+    if not session_id:
+        return None
+
+    bound_turn_count = context.cli_session_turn_counts.get(session_key)
+    if bound_turn_count is None:
+        # Binding predates turn tracking: the native session cannot be proven to
+        # cover the whole thread.
+        logger.debug(f"[FLOW] CLI session {session_key} on thread {thread_id} has no turn marker; not resuming")
+        return None
+
+    if bound_turn_count > len(context.turns):
+        logger.debug(
+            f"[FLOW] CLI session {session_key} on thread {thread_id} is bound to {bound_turn_count} turns "
+            f"but only {len(context.turns)} remain; not resuming"
+        )
+        return None
+
+    extra_turns = context.turns[bound_turn_count:]
+    if len(extra_turns) > 1 or (extra_turns and extra_turns[0].role != "user"):
+        logger.debug(
+            f"[FLOW] Thread {thread_id} gained {len(extra_turns)} turn(s) from other tools after "
+            f"binding {session_key}; not resuming the native CLI session"
+        )
+        return None
+
+    return session_id
+
+
+def set_thread_cli_session(thread_id: str, session_key: str, session_id: str) -> bool:
+    """Bind a native CLI session ID to a thread/session key and refresh the TTL.
+
+    Args:
+        thread_id: UUID of the conversation thread
+        session_key: Key identifying the CLI client + role (e.g. "claude:codereviewer")
+        session_id: Native CLI session ID reported by the CLI
+
+    Returns:
+        bool: True when the mapping was persisted, False otherwise
+    """
+    if not thread_id or not session_key or not session_id:
+        return False
+
+    context = get_thread(thread_id)
+    if not context:
+        logger.debug(f"[FLOW] Thread {thread_id} not found for CLI session binding")
+        return False
+
+    context.cli_sessions[session_key] = session_id
+    context.cli_session_turn_counts[session_key] = len(context.turns)
+    context.last_updated_at = datetime.now(timezone.utc).isoformat()
+
+    try:
+        storage = get_storage()
+        key = f"thread:{thread_id}"
+        storage.setex(key, CONVERSATION_TIMEOUT_SECONDS, context.model_dump_json())  # Refresh TTL
+        return True
+    except Exception as e:
+        logger.debug(f"[FLOW] Failed to persist CLI session binding: {type(e).__name__}")
         return False
 
 
