@@ -756,8 +756,10 @@ async def handle_call_tool(name: str, arguments: dict[str, Any]) -> list[TextCon
     except Exception:
         pass
 
-    # Handle thread context reconstruction if continuation_id is present
-    if "continuation_id" in arguments and arguments["continuation_id"]:
+    # Handle thread context reconstruction if continuation_id is present.
+    # A job_id poll/cancel reuses the thread created by the original call, so it must
+    # not trigger history reconstruction on top of that.
+    if "continuation_id" in arguments and arguments["continuation_id"] and not arguments.get("job_id"):
         continuation_id = arguments["continuation_id"]
         logger.debug(f"Resuming conversation thread: {continuation_id}")
         logger.debug(
@@ -1263,7 +1265,14 @@ async def reconstruct_thread_context(arguments: dict[str, Any]) -> dict[str, Any
     if context.initial_context:
         logger.debug(f"[CONVERSATION_DEBUG] Merging initial context with {len(context.initial_context)} parameters")
         for key, value in context.initial_context.items():
-            if key not in enhanced_arguments and key not in ["temperature", "thinking_mode", "model"]:
+            if key not in enhanced_arguments and key not in [
+                "temperature",
+                "thinking_mode",
+                "model",
+                "job_id",
+                "wait_seconds",
+                "cancel_job",
+            ]:
                 enhanced_arguments[key] = value
                 logger.debug(f"[CONVERSATION_DEBUG] Merged initial context param: {key}")
 

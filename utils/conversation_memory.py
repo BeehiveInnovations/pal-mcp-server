@@ -246,7 +246,16 @@ def create_thread(tool_name: str, initial_request: dict[str, Any], parent_thread
     filtered_context = {
         k: v
         for k, v in initial_request.items()
-        if k not in ["temperature", "thinking_mode", "model", "continuation_id"]
+        if k
+        not in [
+            "temperature",
+            "thinking_mode",
+            "model",
+            "continuation_id",
+            "job_id",
+            "wait_seconds",
+            "cancel_job",
+        ]
     }
 
     context = ThreadContext(

@@ -1,3 +1,4 @@
+import asyncio
 import json
 
 import pytest
@@ -185,3 +186,166 @@ async def test_clink_tool_truncates_without_summary(monkeypatch):
     assert metadata.get("output_truncated") is True
     assert metadata.get("events_removed_for_normal") is True
     assert metadata.get("output_original_length") == len(long_text)
+
+
+# ---------------------------------------------------------------------------
+# Background job handoff (MCP client deadline protection)
+# ---------------------------------------------------------------------------
+
+
+def _slow_agent_factory(*, delay=0.25, content="Slow review finished"):
+    async def run(self, **kwargs):
+        await asyncio.sleep(delay)
+        return AgentOutput(
+            parsed=ParsedCLIResponse(content=content, metadata={"model_used": "gemini-2.5-pro"}),
+            sanitized_command=["gemini", "-o", "json"],
+            returncode=0,
+            stdout=json.dumps({"response": content}),
+            stderr="",
+            duration_seconds=delay,
+            parser_name="gemini_json",
+            output_file_content=None,
+        )
+
+    return type("SlowAgent", (), {"run": run})
+
+
+async def _poll_until_done(tool, job_id, *, attempts=60):
+    payload = None
+    for _ in range(attempts):
+        results = await tool.execute({"job_id": job_id, "wait_seconds": 1})
+        payload = json.loads(results[0].text)
+        if payload["status"] != "in_progress":
+            return payload
+        await asyncio.sleep(0.05)
+    return payload
+
+
+@pytest.mark.asyncio
+async def test_clink_tool_hands_back_job_id_when_cli_is_slow(monkeypatch):
+    tool = CLinkTool()
+    monkeypatch.setattr("tools.clink.create_agent", lambda client: _slow_agent_factory()())
+
+    results = await tool.execute(
+        {
+            "prompt": "Review the deployment change",
+            "cli_name": "gemini",
+            "role": "default",
+            "wait_seconds": 0,
+            "absolute_file_paths": [],
+            "images": [],
+        }
+    )
+    payload = json.loads(results[0].text)
+
+    assert payload["status"] == "in_progress"
+    metadata = payload["metadata"]
+    assert metadata["cli_name"] == "gemini"
+    job_id = metadata["job_id"]
+    assert job_id
+
+    finished = await _poll_until_done(tool, job_id)
+    assert finished["status"] in {"success", "continuation_available"}
+    assert "Slow review finished" in finished["content"]
+
+
+@pytest.mark.asyncio
+async def test_clink_tool_job_result_is_cached_for_repeat_polls(monkeypatch):
+    tool = CLinkTool()
+    monkeypatch.setattr("tools.clink.create_agent", lambda client: _slow_agent_factory(delay=0.05)())
+
+    first = await tool.execute({"prompt": "Review", "cli_name": "gemini", "role": "default", "wait_seconds": 0})
+    job_id = json.loads(first[0].text)["metadata"]["job_id"]
+
+    finished = await _poll_until_done(tool, job_id)
+    assert finished["status"] in {"success", "continuation_available"}
+
+    # The same handle keeps returning the cached payload without re-running the CLI.
+    again = await tool.execute({"job_id": job_id})
+    repeat = json.loads(again[0].text)
+    assert repeat["content"] == finished["content"]
+
+
+@pytest.mark.asyncio
+async def test_clink_tool_job_cancel_stops_running_cli(monkeypatch):
+    tool = CLinkTool()
+    cancelled = asyncio.Event()
+
+    class CancellableAgent:
+        async def run(self, **kwargs):
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+    monkeypatch.setattr("tools.clink.create_agent", lambda client: CancellableAgent())
+
+    started = await tool.execute({"prompt": "Review", "cli_name": "gemini", "role": "default", "wait_seconds": 0})
+    job_id = json.loads(started[0].text)["metadata"]["job_id"]
+
+    # Let the background task actually enter the CLI call before cancelling it.
+    await asyncio.sleep(0.05)
+
+    result = await tool.execute({"job_id": job_id, "cancel_job": True})
+    payload = json.loads(result[0].text)
+
+    assert payload["status"] == "success"
+    assert payload["metadata"]["cancelled"] is True
+    assert cancelled.is_set()
+
+    # Polling a cancelled job must not resurrect it.
+    after = json.loads((await tool.execute({"job_id": job_id}))[0].text)
+    assert after["metadata"].get("cancelled") is True
+
+
+@pytest.mark.asyncio
+async def test_clink_tool_rejects_unknown_job_id():
+    from tools.shared.exceptions import ToolExecutionError
+
+    tool = CLinkTool()
+
+    with pytest.raises(ToolExecutionError):
+        await tool.execute({"job_id": "does-not-exist"})
+
+
+@pytest.mark.asyncio
+async def test_clink_tool_requires_prompt_without_job_id():
+    from tools.shared.exceptions import ToolExecutionError
+
+    tool = CLinkTool()
+
+    with pytest.raises(ToolExecutionError):
+        await tool.execute({"cli_name": "gemini"})
+
+
+def test_clink_schema_exposes_job_controls():
+    tool = CLinkTool()
+    schema = tool.get_input_schema()
+
+    assert "job_id" in schema["properties"]
+    assert "wait_seconds" in schema["properties"]
+    assert "cancel_job" in schema["properties"]
+    # prompt cannot be required: a job_id poll intentionally omits it.
+    assert schema["required"] == []
+
+
+def test_clink_default_wait_seconds_env_override(monkeypatch):
+    """Hosts with a different per-call deadline can tune the wait budget."""
+    from tools import clink as clink_module
+
+    monkeypatch.delenv("CLINK_DEFAULT_WAIT_SECONDS", raising=False)
+    assert clink_module._get_default_wait_seconds() == clink_module.DEFAULT_WAIT_SECONDS
+
+    monkeypatch.setenv("CLINK_DEFAULT_WAIT_SECONDS", "42.5")
+    assert clink_module._get_default_wait_seconds() == 42.5
+
+    # Out-of-range values are clamped to [0, MAX_WAIT_SECONDS].
+    monkeypatch.setenv("CLINK_DEFAULT_WAIT_SECONDS", "9999")
+    assert clink_module._get_default_wait_seconds() == float(clink_module.MAX_WAIT_SECONDS)
+
+    monkeypatch.setenv("CLINK_DEFAULT_WAIT_SECONDS", "-5")
+    assert clink_module._get_default_wait_seconds() == 0.0
+
+    monkeypatch.setenv("CLINK_DEFAULT_WAIT_SECONDS", "not-a-number")
+    assert clink_module._get_default_wait_seconds() == clink_module.DEFAULT_WAIT_SECONDS
