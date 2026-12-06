@@ -42,7 +42,9 @@ def claude_agent():
     return ClaudeAgent(client), role
 
 
-async def _run_agent_with_process(monkeypatch, agent, role, process, *, system_prompt="System prompt"):
+async def _run_agent_with_process(
+    monkeypatch, agent, role, process, *, system_prompt="System prompt", resume_session_id=None
+):
     async def fake_create_subprocess_exec(*_args, **_kwargs):
         return process
 
@@ -58,6 +60,7 @@ async def _run_agent_with_process(monkeypatch, agent, role, process, *, system_p
         system_prompt=system_prompt,
         files=[],
         images=[],
+        resume_session_id=resume_session_id,
     )
 
 
@@ -79,6 +82,37 @@ async def test_claude_agent_injects_system_prompt(monkeypatch, claude_agent):
     assert "--append-system-prompt" in result.sanitized_command
     idx = result.sanitized_command.index("--append-system-prompt")
     assert result.sanitized_command[idx + 1] == "System prompt"
+    assert process.stdin_data.decode().startswith("Respond with 42")
+
+
+@pytest.mark.asyncio
+async def test_claude_agent_resume_session_flag(monkeypatch, claude_agent):
+    agent, role = claude_agent
+    stdout_payload = json.dumps(
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "result": "42",
+            "session_id": "sess-123",
+        }
+    ).encode()
+    process = DummyProcess(stdout=stdout_payload)
+
+    result = await _run_agent_with_process(
+        monkeypatch,
+        agent,
+        role,
+        process,
+        resume_session_id="sess-123",
+    )
+
+    assert ["--resume", "sess-123"] == result.sanitized_command[
+        result.sanitized_command.index("--resume") : result.sanitized_command.index("--resume") + 2
+    ]
+    # A resumed session replays the system prompt snapshot recorded by the CLI, so it
+    # must not be appended again (that would invalidate the cached prefix).
+    assert "--append-system-prompt" not in result.sanitized_command
     assert process.stdin_data.decode().startswith("Respond with 42")
 
 

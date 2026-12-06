@@ -4,6 +4,7 @@ import pytest
 
 from clink import get_registry
 from clink.agents import AgentOutput
+from clink.agents.base import CLIAgentError
 from clink.parsers.base import ParsedCLIResponse
 from tools.clink import MAX_RESPONSE_CHARS, CLinkTool
 
@@ -185,3 +186,175 @@ async def test_clink_tool_truncates_without_summary(monkeypatch):
     assert metadata.get("output_truncated") is True
     assert metadata.get("events_removed_for_normal") is True
     assert metadata.get("output_original_length") == len(long_text)
+
+
+# ---------------------------------------------------------------------------
+# Native Claude session reuse (--resume) and fresh-session escape hatch
+# ---------------------------------------------------------------------------
+
+
+def _claude_agent_output(*, content="ok", session_id=None):
+    metadata = {"model_used": "claude-sonnet-5-5"}
+    if session_id:
+        metadata["session_id"] = session_id
+    return AgentOutput(
+        parsed=ParsedCLIResponse(content=content, metadata=metadata),
+        sanitized_command=["claude", "--print"],
+        returncode=0,
+        stdout="{}",
+        stderr="",
+        duration_seconds=0.1,
+        parser_name="claude_json",
+        output_file_content=None,
+    )
+
+
+class _RecordingClaudeAgent:
+    """Test double that records kwargs and mimics a Claude CLI session."""
+
+    def __init__(self, *, fail_on_resume=False):
+        self.calls = []
+        self.session_counter = 0
+        self.fail_on_resume = fail_on_resume
+
+    async def run(self, **kwargs):
+        self.calls.append(kwargs)
+        if kwargs.get("resume_session_id") and self.fail_on_resume:
+            self.fail_on_resume = False
+            raise CLIAgentError("resume failed: session not found")
+
+        self.session_counter += 1
+        return _claude_agent_output(session_id=f"claude-sess-{self.session_counter}")
+
+
+async def _start_claude_thread(tool, agent, monkeypatch):
+    monkeypatch.setattr("tools.clink.create_agent", lambda client: agent)
+    result = await tool.execute(
+        {
+            "prompt": "Initial review request",
+            "cli_name": "claude",
+            "role": "codereviewer",
+            "absolute_file_paths": [],
+            "images": [],
+        }
+    )
+    payload = json.loads(result[0].text)
+    return payload["continuation_offer"]["continuation_id"]
+
+
+@pytest.mark.asyncio
+async def test_clink_tool_claude_native_session_resume(monkeypatch):
+    tool = CLinkTool()
+    agent = _RecordingClaudeAgent()
+    continuation_id = await _start_claude_thread(tool, agent, monkeypatch)
+
+    # Fresh thread: no native resume, new session id gets bound.
+    assert agent.calls[0].get("resume_session_id") is None
+
+    enhanced_prompt = (
+        "=== CONVERSATION HISTORY ===\n--- Turn 1 (Agent) ---\nInitial review request\n\n"
+        "=== NEW USER INPUT ===\nFollow-up question"
+    )
+    result = await tool.execute(
+        {
+            "prompt": enhanced_prompt,
+            "_raw_prompt": "Follow-up question",
+            "cli_name": "claude",
+            "role": "codereviewer",
+            "continuation_id": continuation_id,
+            "absolute_file_paths": [],
+            "images": [],
+        }
+    )
+    payload = json.loads(result[0].text)
+    metadata = payload.get("metadata", {})
+
+    second_call = agent.calls[1]
+    assert second_call["resume_session_id"] == "claude-sess-1"
+    assert "=== CONVERSATION HISTORY ===" not in second_call["prompt"]
+    assert second_call["prompt"].startswith("Follow-up question")
+    # Resumed session must not re-append the system prompt.
+    assert second_call["system_prompt"] is None
+    assert metadata["session_resumed"] is True
+
+
+@pytest.mark.asyncio
+async def test_clink_tool_claude_fresh_session_override(monkeypatch):
+    from utils.conversation_memory import get_thread_cli_session
+
+    tool = CLinkTool()
+    agent = _RecordingClaudeAgent()
+    continuation_id = await _start_claude_thread(tool, agent, monkeypatch)
+
+    result = await tool.execute(
+        {
+            "prompt": "=== CONVERSATION HISTORY ===\nold\n\n=== NEW USER INPUT ===\nStart over",
+            "_raw_prompt": "Start over",
+            "cli_name": "claude",
+            "role": "codereviewer",
+            "continuation_id": continuation_id,
+            "fresh_session": True,
+            "absolute_file_paths": [],
+            "images": [],
+        }
+    )
+    payload = json.loads(result[0].text)
+    metadata = payload.get("metadata", {})
+
+    assert agent.calls[1].get("resume_session_id") is None
+    assert metadata["session_resumed"] is False
+    # The new session id replaces the previous binding for the same thread/session key.
+    assert get_thread_cli_session(continuation_id, "claude:codereviewer") == "claude-sess-2"
+
+
+@pytest.mark.asyncio
+async def test_clink_tool_claude_resume_role_isolation(monkeypatch):
+    tool = CLinkTool()
+    agent = _RecordingClaudeAgent()
+    continuation_id = await _start_claude_thread(tool, agent, monkeypatch)
+
+    result = await tool.execute(
+        {
+            "prompt": "Different role request",
+            "cli_name": "claude",
+            "role": "default",
+            "continuation_id": continuation_id,
+            "absolute_file_paths": [],
+            "images": [],
+        }
+    )
+    json.loads(result[0].text)
+
+    # Sessions are keyed per client+role, so a new role must not reuse the old session.
+    assert agent.calls[1].get("resume_session_id") is None
+
+
+@pytest.mark.asyncio
+async def test_clink_tool_claude_resume_fallback_on_error(monkeypatch):
+    from utils.conversation_memory import get_thread_cli_session
+
+    tool = CLinkTool()
+    agent = _RecordingClaudeAgent(fail_on_resume=True)
+    continuation_id = await _start_claude_thread(tool, agent, monkeypatch)
+
+    result = await tool.execute(
+        {
+            "prompt": "=== CONVERSATION HISTORY ===\nold\n\n=== NEW USER INPUT ===\nFollow-up",
+            "_raw_prompt": "Follow-up",
+            "cli_name": "claude",
+            "role": "codereviewer",
+            "continuation_id": continuation_id,
+            "absolute_file_paths": [],
+            "images": [],
+        }
+    )
+    payload = json.loads(result[0].text)
+    metadata = payload.get("metadata", {})
+
+    assert len(agent.calls) == 3
+    assert agent.calls[1]["resume_session_id"] == "claude-sess-1"
+    # Fallback retries with the full reconstructed prompt and no native resume.
+    assert agent.calls[2].get("resume_session_id") is None
+    assert "=== CONVERSATION HISTORY ===" in agent.calls[2]["prompt"]
+    assert metadata["session_resumed"] is False
+    assert get_thread_cli_session(continuation_id, "claude:codereviewer") == "claude-sess-2"

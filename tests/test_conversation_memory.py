@@ -771,5 +771,23 @@ class TestConversationFlow:
                 assert large_file in history
 
 
+def test_fresh_session_not_persisted_in_initial_context():
+    """fresh_session is a per-call switch and must not leak into later turns.
+
+    Otherwise a single ``fresh_session=true`` call would be replayed into every
+    follow-up of that thread, permanently preventing native session resumption.
+    """
+    thread_id = create_thread(
+        "clink",
+        {"prompt": "Review", "cli_name": "claude", "fresh_session": True, "continuation_id": "abc"},
+    )
+
+    context = get_thread(thread_id)
+    assert context is not None
+    assert "fresh_session" not in context.initial_context
+    assert "continuation_id" not in context.initial_context
+    assert context.initial_context["cli_name"] == "claude"
+
+
 if __name__ == "__main__":
     pytest.main([__file__])
