@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from clink.agents import base as base_module
 from clink.agents.base import CLIAgentError
 from clink.agents.claude import ClaudeAgent
 from clink.models import ResolvedCLIClient, ResolvedCLIRole
@@ -148,3 +149,53 @@ async def test_base_agent_kills_process_when_cancelled(monkeypatch, claude_agent
         await task
 
     assert process.killed is True
+
+
+@pytest.mark.asyncio
+async def test_cancelled_run_bounds_reap_wait_when_descendant_holds_pipe(monkeypatch, claude_agent):
+    """A descendant holding the inherited pipes must not block cancellation forever."""
+    agent, role = claude_agent
+    monkeypatch.setattr(base_module, "CANCEL_REAP_TIMEOUT_SECONDS", 0.05)
+
+    class StubbornProcess:
+        def __init__(self):
+            self.returncode = None
+            self.killed = False
+            self.wait_called = False
+            self._killed_event = asyncio.Event()
+
+        async def communicate(self, input_data=None):
+            if input_data is not None:
+                await self._killed_event.wait()
+                return b"", b""
+            # Post-kill reap: a grandchild still holds the pipe, so EOF never arrives.
+            await asyncio.Event().wait()
+
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+            self._killed_event.set()
+
+        async def wait(self):
+            self.wait_called = True
+            return self.returncode
+
+    process = StubbornProcess()
+
+    async def fake_create_subprocess_exec(*_args, **_kwargs):
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    task = asyncio.create_task(agent.run(role=role, prompt="Respond with 42", system_prompt=None, files=[], images=[]))
+    await asyncio.sleep(0.05)
+    task.cancel()
+
+    done, _pending = await asyncio.wait({task}, timeout=3)
+    assert task in done, "cancellation hung while reaping the killed CLI process"
+    with pytest.raises(asyncio.CancelledError):
+        task.result()
+
+    assert process.killed is True
+    assert process.wait_called is True
