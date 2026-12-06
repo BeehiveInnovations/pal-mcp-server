@@ -109,3 +109,42 @@ async def test_claude_agent_propagates_unparseable_output(monkeypatch, claude_ag
 
     with pytest.raises(CLIAgentError):
         await _run_agent_with_process(monkeypatch, agent, role, process)
+
+
+@pytest.mark.asyncio
+async def test_base_agent_kills_process_when_cancelled(monkeypatch, claude_agent):
+    """Cancelling a run must not leave the CLI process alive in the background."""
+    agent, role = claude_agent
+
+    class HangingProcess:
+        def __init__(self):
+            self.returncode = None
+            self.killed = False
+            self._killed_event = asyncio.Event()
+
+        async def communicate(self, input_data=None):
+            if input_data is not None:
+                await self._killed_event.wait()
+            return b"", b""
+
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+            self._killed_event.set()
+
+    process = HangingProcess()
+
+    async def fake_create_subprocess_exec(*_args, **_kwargs):
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    task = asyncio.create_task(agent.run(role=role, prompt="Respond with 42", system_prompt=None, files=[], images=[]))
+    await asyncio.sleep(0.05)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert process.killed is True

@@ -132,6 +132,20 @@ class BaseCLIAgent:
                 f"CLI '{self.client.name}' timed out after {self.client.timeout_seconds} seconds",
                 returncode=None,
             ) from exc
+        except asyncio.CancelledError:
+            # The caller aborted the request (client disconnect, cancellation, or a
+            # supervisor shutting the job down). Kill the child process so it cannot
+            # keep running unnoticed, then let the cancellation propagate.
+            if process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:  # pragma: no cover - already exited
+                    pass
+                try:
+                    await process.communicate()
+                except Exception:  # pragma: no cover - best effort cleanup
+                    logger.debug("Failed to reap cancelled CLI process", exc_info=True)
+            raise
 
         duration = time.monotonic() - start_time
         return_code = process.returncode
