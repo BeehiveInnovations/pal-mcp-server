@@ -319,6 +319,58 @@ async def test_clink_tool_requires_prompt_without_job_id():
         await tool.execute({"cli_name": "gemini"})
 
 
+@pytest.mark.asyncio
+async def test_clink_tool_cancels_undelivered_job_when_initial_call_is_cancelled(monkeypatch):
+    """A call aborted before the handoff must not leave an unpollable CLI running."""
+    tool = CLinkTool()
+    cancelled = asyncio.Event()
+
+    class CancellableAgent:
+        async def run(self, **kwargs):
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+    monkeypatch.setattr("tools.clink.create_agent", lambda client: CancellableAgent())
+
+    # No wait_seconds: the default wait is long, so the cancel lands inside it.
+    task = asyncio.create_task(tool.execute({"prompt": "Review", "cli_name": "gemini", "role": "default"}))
+    await asyncio.sleep(0.05)
+    assert len(tool._jobs) == 1
+    job_id = next(iter(tool._jobs))
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert cancelled.is_set()
+    assert job_id not in tool._jobs
+
+
+@pytest.mark.asyncio
+async def test_clink_tool_keeps_job_running_when_existing_job_poll_is_cancelled(monkeypatch):
+    """Cancelling a poll of an already-delivered handle must not kill the CLI."""
+    tool = CLinkTool()
+    monkeypatch.setattr("tools.clink.create_agent", lambda client: _slow_agent_factory(delay=0.15)())
+
+    started = await tool.execute({"prompt": "Review", "cli_name": "gemini", "role": "default", "wait_seconds": 0})
+    job_id = json.loads(started[0].text)["metadata"]["job_id"]
+
+    poll = asyncio.create_task(tool.execute({"job_id": job_id}))
+    await asyncio.sleep(0.02)
+    poll.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await poll
+
+    # The caller already holds the handle, so the job must survive and stay pollable.
+    assert job_id in tool._jobs
+    finished = await _poll_until_done(tool, job_id)
+    assert finished["status"] in {"success", "continuation_available"}
+    assert "Slow review finished" in finished["content"]
+
+
 def test_clink_schema_exposes_job_controls():
     tool = CLinkTool()
     schema = tool.get_input_schema()

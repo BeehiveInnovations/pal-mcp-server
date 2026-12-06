@@ -350,7 +350,7 @@ class CLinkTool(SimpleTool):
         job.task = asyncio.create_task(self._run_job(job))
         self._jobs[job.job_id] = job
 
-        return await self._await_job(job, request.wait_seconds)
+        return await self._await_job(job, request.wait_seconds, cancel_on_caller_cancel=True)
 
     # ------------------------------------------------------------------
     # Background job orchestration
@@ -403,7 +403,13 @@ class CLinkTool(SimpleTool):
         job.final_error_json = None
         return [TextContent(type="text", text=job.final_response_json)]
 
-    async def _await_job(self, job: _CLinkJob, wait_seconds: int | None) -> list[TextContent]:
+    async def _await_job(
+        self,
+        job: _CLinkJob,
+        wait_seconds: int | None,
+        *,
+        cancel_on_caller_cancel: bool = False,
+    ) -> list[TextContent]:
         if job.finalized:
             return self._job_result_payload(job)
 
@@ -418,11 +424,38 @@ class CLinkTool(SimpleTool):
                 await asyncio.wait_for(asyncio.shield(job.task), timeout=effective_wait)
             except asyncio.TimeoutError:
                 pass
+            except asyncio.CancelledError:
+                # The caller was cancelled before the wait expired (for example the host
+                # deadline is shorter than the default wait). shield() keeps the job
+                # alive, but on the first call the job_id has not been delivered yet, so
+                # nobody could ever poll or cancel it - clean it up instead of leaking a
+                # token-burning orphan. Later polls already own a handle, so they let the
+                # job keep running.
+                if cancel_on_caller_cancel and not job.finalized:
+                    await self._abandon_job(job)
+                raise
 
         if job.finalized:
             return self._job_result_payload(job)
 
         return self._in_progress_payload(job)
+
+    async def _abandon_job(self, job: _CLinkJob) -> None:
+        """Cancel a detached job whose job_id was never handed to the caller."""
+        job.cancelled = True
+        task = job.task
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.debug("Undelivered clink job %s raised while cancelling", job.job_id, exc_info=True)
+
+        job.finalized = True
+        job.completed_at = time.monotonic()
+        self._jobs.pop(job.job_id, None)
 
     def _job_result_payload(self, job: _CLinkJob) -> list[TextContent]:
         if job.final_error_json:
