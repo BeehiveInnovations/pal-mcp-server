@@ -19,6 +19,14 @@ from clink.parsers import BaseParser, ParsedCLIResponse, ParserError, get_parser
 
 logger = logging.getLogger("clink.agent")
 
+# Upper bound for reaping a killed CLI process during cancellation. A configured CLI
+# may spawn helpers that inherit stdout/stderr, so killing the direct process alone
+# does not necessarily close the pipes; without a bound, the reap wait could hang and
+# the cancellation would never propagate.
+CANCEL_REAP_TIMEOUT_SECONDS = 5.0
+# Upper bound for the follow-up wait() when communicate() timed out.
+CANCEL_WAIT_TIMEOUT_SECONDS = 1.0
+
 
 @dataclass
 class AgentOutput:
@@ -141,10 +149,7 @@ class BaseCLIAgent:
                     process.kill()
                 except ProcessLookupError:  # pragma: no cover - already exited
                     pass
-                try:
-                    await process.communicate()
-                except Exception:  # pragma: no cover - best effort cleanup
-                    logger.debug("Failed to reap cancelled CLI process", exc_info=True)
+                await self._reap_cancelled_process(process)
             raise
 
         duration = time.monotonic() - start_time
@@ -203,6 +208,37 @@ class BaseCLIAgent:
             parser_name=self._parser.name,
             output_file_content=output_file_content,
         )
+
+    async def _reap_cancelled_process(self, process: asyncio.subprocess.Process) -> None:
+        """Reap a killed child without letting cancellation block forever.
+
+        ``communicate()`` only returns once stdout/stderr reach EOF. If the CLI spawned
+        helpers that inherited those pipes, the direct process can be dead while the
+        pipes stay open, so an unbounded wait would hang and the cancellation would
+        never propagate. Bound the reap and fall back to ``wait()``.
+        """
+        try:
+            await asyncio.wait_for(process.communicate(), timeout=CANCEL_REAP_TIMEOUT_SECONDS)
+            return
+        except asyncio.TimeoutError:
+            logger.debug(
+                "Timed out after %.1fs reaping cancelled CLI process for '%s'; a descendant may still "
+                "hold the stdout/stderr pipes open",
+                CANCEL_REAP_TIMEOUT_SECONDS,
+                self.client.name,
+            )
+        except Exception:  # pragma: no cover - best effort cleanup
+            logger.debug("Failed to reap cancelled CLI process", exc_info=True)
+            return
+
+        try:
+            await asyncio.wait_for(process.wait(), timeout=CANCEL_WAIT_TIMEOUT_SECONDS)
+        except Exception:  # pragma: no cover - best effort cleanup
+            logger.debug(
+                "Cancelled CLI process for '%s' could not be reaped after kill",
+                self.client.name,
+                exc_info=True,
+            )
 
     def _build_command(self, *, role: ResolvedCLIRole, system_prompt: str | None) -> list[str]:
         base = list(self.client.executable)
