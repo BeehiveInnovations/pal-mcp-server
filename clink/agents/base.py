@@ -7,6 +7,8 @@ import logging
 import os
 import shlex
 import shutil
+import signal
+import subprocess
 import tempfile
 import time
 from collections.abc import Sequence
@@ -18,6 +20,16 @@ from clink.models import ResolvedCLIClient, ResolvedCLIRole
 from clink.parsers import BaseParser, ParsedCLIResponse, ParserError, get_parser
 
 logger = logging.getLogger("clink.agent")
+
+# Upper bound for reaping a killed CLI process during cancellation. A configured CLI
+# may spawn helpers that inherit stdout/stderr, so killing the direct process alone
+# does not necessarily close the pipes; without a bound, the reap wait could hang and
+# the cancellation would never propagate.
+CANCEL_REAP_TIMEOUT_SECONDS = 5.0
+# Upper bound for the follow-up wait() when communicate() timed out.
+CANCEL_WAIT_TIMEOUT_SECONDS = 1.0
+# Windows has no SIGKILL; fall back to SIGTERM there (the Windows path uses taskkill).
+_KILL_SIGNAL = getattr(signal, "SIGKILL", signal.SIGTERM)
 
 
 @dataclass
@@ -110,12 +122,7 @@ class BaseCLIAgent:
         try:
             process = await asyncio.create_subprocess_exec(
                 *command_with_output_flag,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=cwd,
-                limit=limit,
-                env=env,
+                **self._subprocess_kwargs(cwd=cwd, limit=limit, env=env),
             )
         except FileNotFoundError as exc:
             raise CLIAgentError(f"Executable not found for CLI '{self.client.name}': {exc}") from exc
@@ -132,6 +139,19 @@ class BaseCLIAgent:
                 f"CLI '{self.client.name}' timed out after {self.client.timeout_seconds} seconds",
                 returncode=None,
             ) from exc
+        except asyncio.CancelledError:
+            # The caller aborted the request (client disconnect, cancellation, or a
+            # supervisor shutting the job down). Kill the whole process tree so a CLI
+            # wrapped by a script cannot keep running unnoticed, then let the
+            # cancellation propagate.
+            #
+            # The tree is cleaned up even when the direct child already exited: a wrapper
+            # can exit while the CLI it spawned keeps the inherited stdout/stderr pipes
+            # open, leaving ``communicate()`` blocked and the descendant running (and
+            # billing) unnoticed.
+            await self._terminate_process_tree(process)
+            await self._reap_cancelled_process(process)
+            raise
 
         duration = time.monotonic() - start_time
         return_code = process.returncode
@@ -189,6 +209,123 @@ class BaseCLIAgent:
             parser_name=self._parser.name,
             output_file_content=output_file_content,
         )
+
+    @staticmethod
+    def _subprocess_kwargs(*, cwd: str | None, limit: int, env: dict[str, str]) -> dict[str, object]:
+        """Build subprocess kwargs, isolating the CLI into its own process group.
+
+        The CLI is usually the direct child, but users can configure a wrapper script
+        that launches the real CLI as a grandchild. Putting the child into its own
+        process group/session lets cancellation signal the whole tree instead of only
+        the wrapper, so no CLI keeps running (and billing) after the request aborts.
+        """
+        kwargs: dict[str, object] = {
+            "stdin": asyncio.subprocess.PIPE,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+            "cwd": cwd,
+            "limit": limit,
+            "env": env,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            kwargs["start_new_session"] = True
+        return kwargs
+
+    async def _terminate_process_tree(self, process: asyncio.subprocess.Process) -> None:
+        """Kill the CLI and any descendant it spawned.
+
+        ``process.kill()`` only signals the direct child. When a wrapper script started
+        the real CLI as its own child, that child survives and keeps running, so the
+        whole process group (POSIX) or process tree (Windows) is terminated instead.
+
+        Group cleanup is attempted even when the direct child already exited, because a
+        descendant that inherited the CLI pipes outlives its parent and stays reachable
+        through the process group rooted at the original pid.
+        """
+        pid = getattr(process, "pid", None)
+
+        if os.name == "nt":
+            killed_tree = False
+            if isinstance(pid, int) and pid > 0:
+                try:
+                    result = await asyncio.to_thread(
+                        subprocess.run,
+                        ["taskkill", "/F", "/T", "/PID", str(pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=CANCEL_REAP_TIMEOUT_SECONDS,
+                        check=False,
+                    )
+                    killed_tree = result.returncode == 0
+                except Exception:  # pragma: no cover - best effort cleanup
+                    logger.debug(
+                        "taskkill failed for cancelled CLI process %s ('%s')",
+                        pid,
+                        self.client.name,
+                        exc_info=True,
+                    )
+            if not killed_tree and process.returncode is None:
+                self._kill_direct_process(process)
+            return
+
+        killed_group = False
+        if isinstance(pid, int) and pid > 0:
+            try:
+                # Only signal a group the child actually leads; signalling the parent's
+                # own group would kill this server process too.
+                if pid != os.getpgrp():
+                    os.killpg(pid, _KILL_SIGNAL)
+                    killed_group = True
+            except ProcessLookupError:  # pragma: no cover - already exited
+                killed_group = True
+            except OSError:  # pragma: no cover - best effort cleanup
+                logger.debug(
+                    "killpg failed for cancelled CLI process %s ('%s')",
+                    pid,
+                    self.client.name,
+                    exc_info=True,
+                )
+        if not killed_group and process.returncode is None:
+            self._kill_direct_process(process)
+
+    def _kill_direct_process(self, process: asyncio.subprocess.Process) -> None:
+        try:
+            process.kill()
+        except (ProcessLookupError, OSError):  # pragma: no cover - already exited
+            logger.debug("CLI process for '%s' was already gone", self.client.name, exc_info=True)
+
+    async def _reap_cancelled_process(self, process: asyncio.subprocess.Process) -> None:
+        """Reap a killed child without letting cancellation block forever.
+
+        ``communicate()`` only returns once stdout/stderr reach EOF. If the CLI spawned
+        helpers that inherited those pipes, the direct process can be dead while the
+        pipes stay open, so an unbounded wait would hang and the cancellation would
+        never propagate. Bound the reap and fall back to ``wait()``.
+        """
+        try:
+            await asyncio.wait_for(process.communicate(), timeout=CANCEL_REAP_TIMEOUT_SECONDS)
+            return
+        except asyncio.TimeoutError:
+            logger.debug(
+                "Timed out after %.1fs reaping cancelled CLI process for '%s'; a descendant may still "
+                "hold the stdout/stderr pipes open",
+                CANCEL_REAP_TIMEOUT_SECONDS,
+                self.client.name,
+            )
+        except Exception:  # pragma: no cover - best effort cleanup
+            logger.debug("Failed to reap cancelled CLI process", exc_info=True)
+            return
+
+        try:
+            await asyncio.wait_for(process.wait(), timeout=CANCEL_WAIT_TIMEOUT_SECONDS)
+        except Exception:  # pragma: no cover - best effort cleanup
+            logger.debug(
+                "Cancelled CLI process for '%s' could not be reaped after kill",
+                self.client.name,
+                exc_info=True,
+            )
 
     def _build_command(self, *, role: ResolvedCLIRole, system_prompt: str | None) -> list[str]:
         base = list(self.client.executable)
