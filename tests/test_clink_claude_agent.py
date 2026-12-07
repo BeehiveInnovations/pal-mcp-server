@@ -1,12 +1,17 @@
 import asyncio
 import json
+import os
 import shutil
+import signal
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
 
 from clink.agents import base as base_module
-from clink.agents.base import CLIAgentError
+from clink.agents.base import BaseCLIAgent, CLIAgentError
 from clink.agents.claude import ClaudeAgent
 from clink.models import ResolvedCLIClient, ResolvedCLIRole
 
@@ -149,6 +154,148 @@ async def test_base_agent_kills_process_when_cancelled(monkeypatch, claude_agent
         await task
 
     assert process.killed is True
+
+
+def _pid_is_alive(pid: int) -> bool:
+    """Cross-platform liveness probe that never terminates the target on Windows."""
+    if os.name == "nt":
+        result = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return str(pid) in result.stdout
+
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # pragma: no cover - still alive, owned by another user
+        return True
+    return True
+
+
+def _force_kill(pid: int) -> None:
+    """Best-effort cleanup so a failed assertion never leaves a sleeper behind."""
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        else:
+            os.kill(pid, signal.SIGKILL)
+    except Exception:  # pragma: no cover - cleanup only
+        pass
+
+
+def test_subprocess_isolates_cli_into_its_own_process_group(claude_agent):
+    """The CLI must be startable as its own group so the whole tree can be killed."""
+    agent, _role = claude_agent
+
+    kwargs = agent._subprocess_kwargs(cwd=None, limit=1024, env={})
+
+    if os.name == "nt":
+        assert kwargs["creationflags"] == subprocess.CREATE_NEW_PROCESS_GROUP
+        assert "start_new_session" not in kwargs
+    else:
+        assert kwargs["start_new_session"] is True
+        assert "creationflags" not in kwargs
+
+
+@pytest.mark.asyncio
+async def test_terminate_process_tree_signals_process_group_on_posix(monkeypatch, claude_agent):
+    """POSIX cancellation must signal the child's group, not just the direct child."""
+    agent, _role = claude_agent
+    calls: list[tuple] = []
+
+    class FakeProcess:
+        pid = 4321
+        returncode = None
+
+        def kill(self):  # pragma: no cover - must not be used when killpg works
+            calls.append(("kill",))
+
+    monkeypatch.setattr(base_module.os, "name", "posix", raising=False)
+    monkeypatch.setattr(base_module.os, "getpgrp", lambda: 1, raising=False)
+    monkeypatch.setattr(base_module.os, "killpg", lambda pgid, sig: calls.append(("killpg", pgid, sig)), raising=False)
+
+    await agent._terminate_process_tree(FakeProcess())
+
+    assert ("killpg", 4321, base_module._KILL_SIGNAL) in calls
+    assert ("kill",) not in calls
+
+
+async def _assert_cancel_kills_wrapper_descendants(tmp_path: Path) -> None:
+    """Start a wrapper script that spawns the real CLI, cancel it, verify the tree dies."""
+    pid_file = tmp_path / "child.pid"
+    wrapper = tmp_path / "wrapper.py"
+    wrapper.write_text(
+        "import pathlib, subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(child.pid), encoding='utf-8')\n"
+        "time.sleep(120)\n",
+        encoding="utf-8",
+    )
+
+    prompt_path = Path("systemprompts/clink/default.txt").resolve()
+    role = ResolvedCLIRole(name="default", prompt_path=prompt_path, role_args=[])
+    client = ResolvedCLIClient(
+        name="wrapper",
+        executable=[sys.executable, str(wrapper), str(pid_file)],
+        internal_args=[],
+        config_args=[],
+        env={},
+        timeout_seconds=120,
+        parser="claude_json",
+        runner="generic",
+        roles={"default": role},
+        output_to_file=None,
+        working_dir=None,
+    )
+    agent = BaseCLIAgent(client)
+
+    child_pid: int | None = None
+    try:
+        task = asyncio.create_task(agent.run(role=role, prompt="hi", system_prompt=None, files=[], images=[]))
+
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and not pid_file.exists():
+            await asyncio.sleep(0.05)
+        assert pid_file.exists(), "wrapper never reported the grandchild pid"
+
+        child_pid = int(pid_file.read_text().strip())
+        assert _pid_is_alive(child_pid)
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and _pid_is_alive(child_pid):
+            await asyncio.sleep(0.1)
+        assert not _pid_is_alive(child_pid), "the CLI grandchild survived cancellation"
+    finally:
+        if child_pid is not None:
+            _force_kill(child_pid)
+
+
+def test_cancelled_run_kills_descendant_cli_process(tmp_path):
+    """A CLI launched by a wrapper script must not survive cancellation.
+
+    Runs in its own event loop: the Windows test suite uses a selector loop, which
+    cannot create subprocesses, so a proactor loop is installed for this scenario.
+    """
+    policy = asyncio.get_event_loop_policy()
+    if os.name == "nt":
+        asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+    try:
+        asyncio.run(_assert_cancel_kills_wrapper_descendants(tmp_path))
+    finally:
+        asyncio.set_event_loop_policy(policy)
 
 
 @pytest.mark.asyncio
