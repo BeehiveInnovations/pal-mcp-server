@@ -358,10 +358,12 @@ class BaseCLIAgent:
         except FileNotFoundError as exc:
             if windows_job is not None:
                 windows_job.close()
+            self._discard_output_file(output_file_path)
             raise CLIAgentError(f"Executable not found for CLI '{self.client.name}': {exc}") from exc
         except BaseException:
             if windows_job is not None:
                 windows_job.close()
+            self._discard_output_file(output_file_path)
             raise
 
         if windows_job is not None:
@@ -380,6 +382,7 @@ class BaseCLIAgent:
                     else:
                         self._kill_direct_process(process)
                     windows_job.close()
+                    self._discard_output_file(output_file_path)
                     raise CLIAgentError(
                         f"Failed to resume the suspended CLI process for '{self.client.name}'",
                         returncode=None,
@@ -400,6 +403,7 @@ class BaseCLIAgent:
         except asyncio.TimeoutError as exc:
             process.kill()
             await process.communicate()
+            self._discard_output_file(output_file_path)
             raise CLIAgentError(
                 f"CLI '{self.client.name}' timed out after {self.client.timeout_seconds} seconds",
                 returncode=None,
@@ -416,6 +420,10 @@ class BaseCLIAgent:
             # billing) unnoticed.
             await self._terminate_process_tree(process, windows_job=windows_job)
             await self._reap_cancelled_process(process)
+            # The normal-success path unlinks the output file after reading it; an aborted
+            # run never gets there, so drop the partial file here to avoid leaving
+            # ``clink-*.json`` behind in the temp directory.
+            self._discard_output_file(output_file_path)
             raise
         finally:
             # Closing the job handle also kills anything still inside it, so a wrapper
@@ -615,6 +623,25 @@ class BaseCLIAgent:
                 self.client.name,
                 exc_info=True,
             )
+
+    def _discard_output_file(self, output_file_path: Path | None) -> None:
+        """Remove a partially written ``output_to_file`` capture on an aborted run.
+
+        The normal-success path unlinks the capture after reading it; a cancelled or
+        failed run returns before that, so the temporary ``clink-*.json`` would stay
+        behind in the temp directory.
+        """
+        if output_file_path is None:
+            return
+
+        config = self.client.output_to_file
+        if config is None or not config.cleanup:
+            return
+
+        try:
+            output_file_path.unlink(missing_ok=True)
+        except OSError:  # pragma: no cover - best effort cleanup
+            logger.debug("Failed to remove CLI output file %s", output_file_path, exc_info=True)
 
     def _build_command(self, *, role: ResolvedCLIRole, system_prompt: str | None) -> list[str]:
         base = list(self.client.executable)

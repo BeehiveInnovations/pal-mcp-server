@@ -686,24 +686,38 @@ class CLinkTool(SimpleTool):
             # ``prompt``; resolving prompt.txt must splice the file body in rather than throw
             # that history away.
             reconstructed_prompt = request.prompt or ""
-            user_content = self.handle_prompt_file_with_fallback(request).strip()
-            # An inline prompt may be omitted when the caller supplies prompt.txt, so the
-            # emptiness check happens after the file fallback had a chance to provide it.
-            if not user_content:
-                self._raise_tool_error("clink requires a non-empty 'prompt' when no job_id is supplied.")
             if prompt_file_supplied:
-                cli_prompt = user_content
-                if "=== CONVERSATION HISTORY" in reconstructed_prompt:
-                    current_arguments = getattr(self, "_current_arguments", None) or {}
-                    cli_prompt = self._merge_prompt_file_into_history(
-                        reconstructed_prompt,
-                        user_content,
-                        raw_inline_prompt=current_arguments.get("_original_user_prompt"),
+                # ``handle_prompt_file_with_fallback()`` silently falls back to
+                # ``request.prompt`` when the file cannot be read, which on a continuation is
+                # the reconstructed history: that would ship (and record) history as if it
+                # were the new user turn. Read the file explicitly and reject it instead.
+                prompt_content, updated_files = self.handle_prompt_file(self.get_request_files(request))
+                if not (prompt_content or "").strip():
+                    self._raise_tool_error(
+                        "clink could not read a non-empty prompt from 'prompt.txt'; refusing to "
+                        "reuse the reconstructed conversation history as the prompt."
                     )
+                size_check = self.check_prompt_size(self.get_prompt_content_for_size_validation(prompt_content))
+                if size_check:
+                    self._raise_tool_error(ToolOutput(**size_check).model_dump_json())
+                self.set_request_files(request, updated_files or [])
+                file_body = prompt_content.strip()
                 # Keep ``request.prompt`` clean (the file body only): it is the user turn
                 # conversation memory must record, while the CLI receives the merged prompt.
-                request.prompt = user_content
-                user_content = cli_prompt
+                request.prompt = file_body
+                user_content = file_body
+                if "=== CONVERSATION HISTORY" in reconstructed_prompt:
+                    current_arguments = getattr(self, "_current_arguments", None) or {}
+                    user_content = self._merge_prompt_file_into_history(
+                        reconstructed_prompt,
+                        file_body,
+                        raw_inline_prompt=current_arguments.get("_original_user_prompt"),
+                    )
+            else:
+                user_content = self.handle_prompt_file_with_fallback(request).strip()
+                # An inline prompt is mandatory when no prompt.txt was supplied.
+                if not user_content:
+                    self._raise_tool_error("clink requires a non-empty 'prompt' when no job_id is supplied.")
             # ``handle_prompt_file()`` reports updated files as ``None`` when prompt.txt was
             # the only file, leaving ``absolute_file_paths`` untouched; drop prompt.txt so
             # it is neither re-referenced below nor forwarded to the CLI.

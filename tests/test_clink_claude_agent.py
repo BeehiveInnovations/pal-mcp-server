@@ -13,7 +13,7 @@ import pytest
 from clink.agents import base as base_module
 from clink.agents.base import BaseCLIAgent, CLIAgentError
 from clink.agents.claude import ClaudeAgent
-from clink.models import ResolvedCLIClient, ResolvedCLIRole
+from clink.models import OutputCaptureConfig, ResolvedCLIClient, ResolvedCLIRole
 
 
 class DummyProcess:
@@ -404,6 +404,75 @@ async def test_cancelled_run_cleans_process_tree_when_direct_process_already_exi
 
     assert terminated == [process], "process tree was not cleaned up after the wrapper exited"
     assert reaped == [process]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cleanup,expect_removed", [(True, True), (False, False)])
+async def test_cancelled_run_discards_partial_output_file(monkeypatch, tmp_path, cleanup, expect_removed):
+    """An aborted run must drop its clink-*.json capture when cleanup is enabled."""
+    prompt_path = Path("systemprompts/clink/default.txt").resolve()
+    role = ResolvedCLIRole(name="default", prompt_path=prompt_path, role_args=[])
+    client = ResolvedCLIClient(
+        name="claude",
+        executable=["claude"],
+        internal_args=["--print", "--output-format", "json"],
+        config_args=[],
+        env={},
+        timeout_seconds=30,
+        parser="claude_json",
+        runner="generic",
+        roles={"default": role},
+        output_to_file=OutputCaptureConfig(flag_template="--output {path}", cleanup=cleanup),
+        working_dir=None,
+    )
+    agent = BaseCLIAgent(client)
+
+    output_path = tmp_path / "clink-partial.json"
+
+    def fake_mkstemp(prefix="", suffix=""):
+        fd = os.open(output_path, os.O_CREAT | os.O_RDWR)
+        return fd, str(output_path)
+
+    monkeypatch.setattr(base_module.tempfile, "mkstemp", fake_mkstemp)
+
+    class HangingProcess:
+        def __init__(self):
+            self.returncode = None
+
+        async def communicate(self, input_data=None):
+            if input_data is not None:
+                await asyncio.Event().wait()
+            return b"", b""
+
+    process = HangingProcess()
+
+    async def fake_create_subprocess_exec(*_args, **_kwargs):
+        return process
+
+    async def fake_terminate(target, *, windows_job=None):
+        return None
+
+    async def fake_reap(target):
+        return None
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(agent, "_terminate_process_tree", fake_terminate)
+    monkeypatch.setattr(agent, "_reap_cancelled_process", fake_reap)
+
+    task = asyncio.create_task(agent.run(role=role, prompt="Respond with 42", system_prompt=None, files=[], images=[]))
+    for _ in range(200):
+        if output_path.exists():
+            break
+        await asyncio.sleep(0.01)
+    assert output_path.exists()
+    output_path.write_text('{"partial": ', encoding="utf-8")
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert output_path.exists() is (not expect_removed)
 
 
 async def _assert_cancel_kills_descendants_after_wrapper_exit(tmp_path: Path) -> None:

@@ -435,6 +435,45 @@ async def test_clink_continuation_with_prompt_file_preserves_history_and_records
 
 
 @pytest.mark.asyncio
+async def test_clink_rejects_unreadable_prompt_file_on_continuation(tmp_path, monkeypatch):
+    """An unreadable prompt.txt must error out instead of reusing thread history."""
+    from server import reconstruct_thread_context
+    from tools.shared.exceptions import ToolExecutionError
+    from utils.conversation_memory import add_turn, create_thread, get_thread
+    from utils.model_context import ModelContext
+
+    thread_id = create_thread("clink", {"prompt": "First question"})
+    assert add_turn(thread_id, "user", "First question")
+    assert add_turn(thread_id, "assistant", "First answer")
+
+    prompt_file = tmp_path / "prompt.txt"
+    prompt_file.write_text("Follow-up from file", encoding="utf-8")
+
+    def broken_read(_path):
+        raise OSError("permission denied")
+
+    monkeypatch.setattr("tools.shared.base_tool.read_file_content", broken_read)
+
+    enhanced = await reconstruct_thread_context(
+        {
+            "continuation_id": thread_id,
+            "prompt": "",
+            "absolute_file_paths": [str(prompt_file)],
+            "cli_name": "gemini",
+            "role": "default",
+            "_model_context": ModelContext("gemini-2.5-flash"),
+        }
+    )
+
+    with pytest.raises(ToolExecutionError) as excinfo:
+        await CLinkTool().execute(enhanced)
+
+    # The reconstructed history must never be accepted as the prompt.txt body.
+    assert "prompt.txt" in str(excinfo.value)
+    assert len(get_thread(thread_id).turns) == 2
+
+
+@pytest.mark.asyncio
 async def test_clink_tool_rejects_unknown_job_id():
     from tools.shared.exceptions import ToolExecutionError
 
