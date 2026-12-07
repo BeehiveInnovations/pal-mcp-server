@@ -144,9 +144,13 @@ class BaseCLIAgent:
             # supervisor shutting the job down). Kill the whole process tree so a CLI
             # wrapped by a script cannot keep running unnoticed, then let the
             # cancellation propagate.
-            if process.returncode is None:
-                await self._terminate_process_tree(process)
-                await self._reap_cancelled_process(process)
+            #
+            # The tree is cleaned up even when the direct child already exited: a wrapper
+            # can exit while the CLI it spawned keeps the inherited stdout/stderr pipes
+            # open, leaving ``communicate()`` blocked and the descendant running (and
+            # billing) unnoticed.
+            await self._terminate_process_tree(process)
+            await self._reap_cancelled_process(process)
             raise
 
         duration = time.monotonic() - start_time
@@ -235,6 +239,10 @@ class BaseCLIAgent:
         ``process.kill()`` only signals the direct child. When a wrapper script started
         the real CLI as its own child, that child survives and keeps running, so the
         whole process group (POSIX) or process tree (Windows) is terminated instead.
+
+        Group cleanup is attempted even when the direct child already exited, because a
+        descendant that inherited the CLI pipes outlives its parent and stays reachable
+        through the process group rooted at the original pid.
         """
         pid = getattr(process, "pid", None)
 

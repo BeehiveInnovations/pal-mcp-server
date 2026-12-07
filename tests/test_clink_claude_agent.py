@@ -346,3 +346,123 @@ async def test_cancelled_run_bounds_reap_wait_when_descendant_holds_pipe(monkeyp
 
     assert process.killed is True
     assert process.wait_called is True
+
+
+@pytest.mark.asyncio
+async def test_cancelled_run_cleans_process_tree_when_direct_process_already_exited(monkeypatch, claude_agent):
+    """A dead wrapper must still trigger tree cleanup for its inherited-pipe descendant."""
+    agent, role = claude_agent
+    terminated: list[object] = []
+    reaped: list[object] = []
+
+    class ExitedWrapperProcess:
+        def __init__(self):
+            # The wrapper already exited while a descendant keeps the pipes open.
+            self.returncode = 0
+            self._pipe_held = asyncio.Event()
+
+        async def communicate(self, input_data=None):
+            if input_data is not None:
+                await self._pipe_held.wait()
+            return b"", b""
+
+    process = ExitedWrapperProcess()
+
+    async def fake_create_subprocess_exec(*_args, **_kwargs):
+        return process
+
+    async def fake_terminate(target):
+        terminated.append(target)
+
+    async def fake_reap(target):
+        reaped.append(target)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(agent, "_terminate_process_tree", fake_terminate)
+    monkeypatch.setattr(agent, "_reap_cancelled_process", fake_reap)
+
+    task = asyncio.create_task(agent.run(role=role, prompt="Respond with 42", system_prompt=None, files=[], images=[]))
+    await asyncio.sleep(0.05)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert terminated == [process], "process tree was not cleaned up after the wrapper exited"
+    assert reaped == [process]
+
+
+async def _assert_cancel_kills_descendants_after_wrapper_exit(tmp_path: Path) -> None:
+    """Wrapper exits immediately while its child holds the inherited pipes."""
+    pid_file = tmp_path / "pids.txt"
+    wrapper = tmp_path / "exiting_wrapper.py"
+    wrapper.write_text(
+        "import os, pathlib, subprocess, sys\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+        "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()}\\n{child.pid}', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+
+    prompt_path = Path("systemprompts/clink/default.txt").resolve()
+    role = ResolvedCLIRole(name="default", prompt_path=prompt_path, role_args=[])
+    client = ResolvedCLIClient(
+        name="exiting-wrapper",
+        executable=[sys.executable, str(wrapper), str(pid_file)],
+        internal_args=[],
+        config_args=[],
+        env={},
+        timeout_seconds=120,
+        parser="claude_json",
+        runner="generic",
+        roles={"default": role},
+        output_to_file=None,
+        working_dir=None,
+    )
+    agent = BaseCLIAgent(client)
+
+    child_pid: int | None = None
+    try:
+        task = asyncio.create_task(agent.run(role=role, prompt="hi", system_prompt=None, files=[], images=[]))
+
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if pid_file.exists() and len(pid_file.read_text(encoding="utf-8").split()) == 2:
+                break
+            await asyncio.sleep(0.05)
+        assert pid_file.exists(), "wrapper never reported its pids"
+
+        wrapper_pid_text, child_pid_text = pid_file.read_text(encoding="utf-8").split()
+        wrapper_pid = int(wrapper_pid_text)
+        child_pid = int(child_pid_text)
+
+        # The wrapper must be gone while the child still holds the stdout/stderr pipes,
+        # which is the window where a bare ``returncode is None`` guard skips cleanup.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and _pid_is_alive(wrapper_pid):
+            await asyncio.sleep(0.05)
+        assert not _pid_is_alive(wrapper_pid), "the wrapper process did not exit"
+        assert _pid_is_alive(child_pid), "the grandchild exited before the test could cancel"
+        # Give the event loop a moment to reap the wrapper and record its returncode.
+        await asyncio.sleep(0.2)
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and _pid_is_alive(child_pid):
+            await asyncio.sleep(0.1)
+        assert not _pid_is_alive(child_pid), "the CLI grandchild survived cancellation"
+    finally:
+        if child_pid is not None:
+            _force_kill(child_pid)
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="taskkill cannot reach descendants of an already exited wrapper on Windows",
+)
+def test_cancelled_run_kills_descendants_after_wrapper_exit(tmp_path):
+    """POSIX: an exited wrapper must not let its CLI descendant survive cancellation."""
+    asyncio.run(_assert_cancel_kills_descendants_after_wrapper_exit(tmp_path))
