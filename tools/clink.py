@@ -316,16 +316,15 @@ class CLinkTool(SimpleTool):
         system_prompt_text = role_config.prompt_path.read_text(encoding="utf-8")
         include_system_prompt = not self._use_external_system_prompt(client_config)
 
-        # A prompt.txt-only continuation turn is skipped by reconstruct_thread_context()
-        # (it only records a user turn for a non-empty inline prompt), so remember what the
-        # caller actually supplied before the file is consumed below.
+        # ``prompt.txt`` wins over the inline text and reconstruct_thread_context() only
+        # records a user turn for a non-empty inline prompt, so remember what the caller
+        # actually supplied before the file is consumed below.
         prompt_file_supplied = any(
             Path(file_path).name == "prompt.txt" for file_path in self.get_request_files(request)
         )
         raw_inline_prompt = (
             arguments["_original_user_prompt"] if "_original_user_prompt" in arguments else (request.prompt or "")
         )
-        inline_prompt_was_empty = not (raw_inline_prompt or "").strip()
 
         try:
             prompt_text = await self._prepare_prompt_for_role(
@@ -333,6 +332,7 @@ class CLinkTool(SimpleTool):
                 role_config,
                 system_prompt=system_prompt_text,
                 include_system_prompt=include_system_prompt,
+                raw_inline_prompt=raw_inline_prompt,
             )
         except ToolExecutionError:
             # Prompt validation already produced a structured tool error.
@@ -345,8 +345,13 @@ class CLinkTool(SimpleTool):
         # file references so the CLI is not asked to read it again.
         remaining_files = self.get_request_files(request)
 
-        if continuation_id and prompt_file_supplied and inline_prompt_was_empty:
-            self._record_continuation_user_turn(continuation_id, request.prompt or "", remaining_files)
+        if continuation_id and prompt_file_supplied:
+            self._record_continuation_user_turn(
+                continuation_id,
+                request.prompt or "",
+                remaining_files,
+                raw_inline_prompt=raw_inline_prompt,
+            )
 
         job = _CLinkJob(
             job_id=str(uuid.uuid4()),
@@ -671,8 +676,14 @@ class CLinkTool(SimpleTool):
         *,
         system_prompt: str,
         include_system_prompt: bool,
+        raw_inline_prompt: str | None = None,
     ) -> str:
-        """Load the role prompt and assemble the final user message."""
+        """Load the role prompt and assemble the final user message.
+
+        ``raw_inline_prompt`` is what the caller actually typed: on a continuation
+        ``request.prompt`` carries the reconstructed history, so prompt validation must use
+        the caller's value instead.
+        """
         self._active_system_prompt = system_prompt
         try:
             # handle_prompt_file_with_fallback() prefers prompt.txt over the inline text and
@@ -707,15 +718,19 @@ class CLinkTool(SimpleTool):
                 request.prompt = file_body
                 user_content = file_body
                 if "=== CONVERSATION HISTORY" in reconstructed_prompt:
-                    current_arguments = getattr(self, "_current_arguments", None) or {}
                     user_content = self._merge_prompt_file_into_history(
                         reconstructed_prompt,
                         file_body,
-                        raw_inline_prompt=current_arguments.get("_original_user_prompt"),
+                        raw_inline_prompt=raw_inline_prompt,
                     )
             else:
+                # ``request.prompt`` holds the reconstructed history on a continuation, so the
+                # caller's own input is what has to be validated here: history alone must not
+                # satisfy the contract that a prompt is required outside a job_id poll.
+                caller_prompt = request.prompt if raw_inline_prompt is None else raw_inline_prompt
+                if not caller_prompt.strip():
+                    self._raise_tool_error("clink requires a non-empty 'prompt' when no job_id is supplied.")
                 user_content = self.handle_prompt_file_with_fallback(request).strip()
-                # An inline prompt is mandatory when no prompt.txt was supplied.
                 if not user_content:
                     self._raise_tool_error("clink requires a non-empty 'prompt' when no job_id is supplied.")
             # ``handle_prompt_file()`` reports updated files as ``None`` when prompt.txt was
@@ -759,18 +774,30 @@ class CLinkTool(SimpleTool):
 
         prefix, remainder = reconstructed_prompt.split(marker, 1)
         inline = raw_inline_prompt or ""
-        if inline.strip() and remainder.startswith(inline):
+        if inline and remainder.startswith(inline):
             # prompt.txt wins over the inline text that is already in the history block.
             remainder = remainder[len(inline) :]
         return f"{prefix}{marker}{file_body}{remainder}"
 
-    def _record_continuation_user_turn(self, continuation_id: str, content: str, files: list[str]) -> None:
-        """Persist a file-backed user turn that ``reconstruct_thread_context()`` skipped."""
+    def _record_continuation_user_turn(
+        self, continuation_id: str, content: str, files: list[str], *, raw_inline_prompt: str = ""
+    ) -> None:
+        """Make the thread's newest user turn match the prompt the CLI actually received.
+
+        ``reconstruct_thread_context()`` records the inline prompt as a user turn before this
+        tool resolves ``prompt.txt``. When the file wins it becomes the real new input, so that
+        turn is corrected in place instead of appending a second, conflicting one. A
+        prompt.txt-only turn was never recorded and is appended here.
+        """
         if not content.strip():
             return
         try:
-            from utils.conversation_memory import add_turn
+            from utils.conversation_memory import add_turn, replace_last_user_turn
 
+            if raw_inline_prompt and replace_last_user_turn(
+                continuation_id, content, files=files, expected_content=raw_inline_prompt
+            ):
+                return
             add_turn(continuation_id, "user", content, files=files)
         except Exception:
             logger.debug("Failed to record file-backed user turn for %s", continuation_id, exc_info=True)

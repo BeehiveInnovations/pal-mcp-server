@@ -664,3 +664,107 @@ def test_clink_default_wait_seconds_env_override(monkeypatch):
 
     monkeypatch.setenv("CLINK_DEFAULT_WAIT_SECONDS", "not-a-number")
     assert clink_module._get_default_wait_seconds() == clink_module.DEFAULT_WAIT_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_clink_rejects_empty_prompt_on_continuation(monkeypatch):
+    """A continuation whose caller sent no new prompt must not start a billable job."""
+    from server import reconstruct_thread_context
+    from tools.shared.exceptions import ToolExecutionError
+    from utils.conversation_memory import add_turn, create_thread
+    from utils.model_context import ModelContext
+
+    thread_id = create_thread("clink", {"prompt": "First question"})
+    assert add_turn(thread_id, "user", "First question")
+    assert add_turn(thread_id, "assistant", "First answer")
+
+    def fail_create_agent(client):
+        raise AssertionError("clink must not start a job without a caller prompt")
+
+    monkeypatch.setattr("tools.clink.create_agent", fail_create_agent)
+
+    for prompt in ("", "   "):
+        enhanced = await reconstruct_thread_context(
+            {
+                "continuation_id": thread_id,
+                "prompt": prompt,
+                "cli_name": "gemini",
+                "role": "default",
+                "_model_context": ModelContext("gemini-2.5-flash"),
+            }
+        )
+        # reconstruct_thread_context() puts the history in ``prompt``: that must not count
+        # as the caller's new turn.
+        assert "=== CONVERSATION HISTORY" in enhanced["prompt"]
+
+        with pytest.raises(ToolExecutionError) as excinfo:
+            await CLinkTool().execute(enhanced)
+
+        assert "prompt" in str(excinfo.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.no_mock_provider
+async def test_clink_continuation_prompt_file_replaces_inline_turn(tmp_path, monkeypatch):
+    """prompt.txt wins on a continuation, so the recorded user turn must be its body."""
+    from server import reconstruct_thread_context
+    from utils.conversation_memory import add_turn, create_thread, get_thread
+    from utils.model_context import ModelContext
+
+    thread_id = create_thread("clink", {"prompt": "First question"})
+    assert add_turn(thread_id, "user", "First question")
+    assert add_turn(thread_id, "assistant", "First answer")
+
+    prompt_file = tmp_path / "prompt.txt"
+    prompt_file.write_text("Follow-up from file", encoding="utf-8")
+
+    captured: dict = {}
+
+    async def fake_run(**kwargs):
+        captured.update(kwargs)
+        return AgentOutput(
+            parsed=ParsedCLIResponse(content="File-backed follow-up", metadata={"model_used": "gemini-2.5-pro"}),
+            sanitized_command=["gemini", "-o", "json"],
+            returncode=0,
+            stdout='{"response": "File-backed follow-up"}',
+            stderr="",
+            duration_seconds=0.1,
+            parser_name="gemini_json",
+            output_file_content=None,
+        )
+
+    class DummyAgent:
+        async def run(self, **kwargs):
+            return await fake_run(**kwargs)
+
+    monkeypatch.setattr("tools.clink.create_agent", lambda client: DummyAgent())
+
+    enhanced = await reconstruct_thread_context(
+        {
+            "continuation_id": thread_id,
+            "prompt": "see prompt.txt",
+            "absolute_file_paths": [str(prompt_file)],
+            "cli_name": "gemini",
+            "role": "default",
+            "_model_context": ModelContext("gemini-2.5-flash"),
+        }
+    )
+    assert enhanced["_original_user_prompt"] == "see prompt.txt"
+
+    await CLinkTool().execute(enhanced)
+
+    sent_prompt = captured["prompt"]
+    assert "=== CONVERSATION HISTORY" in sent_prompt
+    assert "=== NEW USER INPUT ===\nFollow-up from file" in sent_prompt
+    # The inline text was replaced by the file body, not sent alongside it.
+    assert "see prompt.txt" not in sent_prompt
+    assert captured["files"] == []
+
+    turns = get_thread(thread_id).turns
+    user_turns = [turn.content for turn in turns if turn.role == "user"]
+    assert user_turns == ["First question", "Follow-up from file"]
+    replaced_turn = turns[-2]
+    assert replaced_turn.role == "user"
+    assert replaced_turn.content == "Follow-up from file"
+    assert not replaced_turn.files
+    assert turns[-1].role == "assistant"

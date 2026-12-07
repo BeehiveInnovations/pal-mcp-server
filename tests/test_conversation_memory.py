@@ -20,6 +20,7 @@ from utils.conversation_memory import (
     build_conversation_history,
     create_thread,
     get_thread,
+    replace_last_user_turn,
 )
 
 
@@ -794,6 +795,54 @@ def test_job_control_fields_not_persisted_in_initial_context():
     assert "wait_seconds" not in context.initial_context
     assert "cancel_job" not in context.initial_context
     assert context.initial_context["cli_name"] == "claude"
+
+
+class TestReplaceLastUserTurn:
+    """Tests for correcting a user turn that was recorded before its input was resolved."""
+
+    def _thread_with_inline_turn(self) -> str:
+        thread_id = create_thread("clink", {"prompt": "First question"})
+        assert add_turn(thread_id, "user", "First question")
+        assert add_turn(thread_id, "assistant", "First answer")
+        assert add_turn(thread_id, "user", "inline prompt", files=["/tmp/inline.py"])
+        return thread_id
+
+    def test_replaces_matching_newest_user_turn(self):
+        thread_id = self._thread_with_inline_turn()
+
+        replaced = replace_last_user_turn(
+            thread_id,
+            "file body",
+            files=["/tmp/file.py"],
+            expected_content="inline prompt",
+        )
+
+        assert replaced is True
+        turns = get_thread(thread_id).turns
+        assert [turn.content for turn in turns] == ["First question", "First answer", "file body"]
+        assert turns[-1].role == "user"
+        assert turns[-1].files == ["/tmp/file.py"]
+
+    def test_keeps_turn_when_expected_content_differs(self):
+        thread_id = self._thread_with_inline_turn()
+
+        replaced = replace_last_user_turn(thread_id, "file body", expected_content="another prompt")
+
+        assert replaced is False
+        turns = get_thread(thread_id).turns
+        assert turns[-1].content == "inline prompt"
+        assert turns[-1].files == ["/tmp/inline.py"]
+
+    def test_returns_false_when_newest_turn_is_assistant(self):
+        thread_id = create_thread("clink", {"prompt": "First question"})
+        assert add_turn(thread_id, "user", "First question")
+        assert add_turn(thread_id, "assistant", "First answer")
+
+        assert replace_last_user_turn(thread_id, "file body") is False
+        assert get_thread(thread_id).turns[-1].content == "First answer"
+
+    def test_returns_false_for_unknown_thread(self):
+        assert replace_last_user_turn("00000000-0000-4000-8000-000000000000", "file body") is False
 
 
 if __name__ == "__main__":

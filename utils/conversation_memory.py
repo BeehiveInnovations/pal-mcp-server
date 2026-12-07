@@ -397,6 +397,55 @@ def add_turn(
         return False
 
 
+def replace_last_user_turn(
+    thread_id: str,
+    content: str,
+    *,
+    files: Optional[list[str]] = None,
+    expected_content: Optional[str] = None,
+) -> bool:
+    """Replace the content of the newest user turn in an existing thread.
+
+    Some tools resolve the caller's input after the host has already recorded it as a
+    user turn (for example when a ``prompt.txt`` file overrides an inline prompt). This
+    helper corrects that turn in place instead of appending a second, conflicting one.
+
+    Args:
+        thread_id: UUID of the conversation thread.
+        content: New content for the newest user turn.
+        files: Replacement file list for that turn (``None`` leaves it untouched).
+        expected_content: When given, the turn is only replaced if its current content
+            matches this value, which keeps the update from rewriting an unrelated turn.
+
+    Returns:
+        bool: ``True`` when the turn was replaced, ``False`` when the thread is missing,
+        the newest turn is not a user turn, or its content does not match.
+    """
+    context = get_thread(thread_id)
+    if not context or not context.turns:
+        return False
+
+    last_turn = context.turns[-1]
+    if last_turn.role != "user":
+        return False
+    if expected_content is not None and last_turn.content != expected_content:
+        return False
+
+    last_turn.content = content
+    if files is not None:
+        last_turn.files = files
+    context.last_updated_at = datetime.now(timezone.utc).isoformat()
+
+    try:
+        storage = get_storage()
+        key = f"thread:{thread_id}"
+        storage.setex(key, CONVERSATION_TIMEOUT_SECONDS, context.model_dump_json())  # Refresh TTL
+        return True
+    except Exception as e:
+        logger.debug(f"[FLOW] Failed to replace last user turn in storage: {type(e).__name__}")
+        return False
+
+
 def get_thread_chain(thread_id: str, max_depth: int = 20) -> list[ThreadContext]:
     """
     Traverse the parent chain to get all threads in conversation sequence.
