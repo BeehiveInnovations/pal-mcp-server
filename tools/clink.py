@@ -621,6 +621,11 @@ class CLinkTool(SimpleTool):
             # emptiness check happens after the file fallback had a chance to provide it.
             if not user_content:
                 self._raise_tool_error("clink requires a non-empty 'prompt' when no job_id is supplied.")
+            # The file body is the user's turn. Keep it on the request so conversation
+            # memory records the request instead of an empty prompt once prompt.txt has
+            # been consumed and dropped from the file list below.
+            if not self.get_request_prompt(request).strip():
+                request.prompt = user_content
             # ``handle_prompt_file()`` reports updated files as ``None`` when prompt.txt was
             # the only file, leaving ``absolute_file_paths`` untouched; drop prompt.txt so
             # it is neither re-referenced below nor forwarded to the CLI.

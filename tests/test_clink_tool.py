@@ -362,6 +362,48 @@ async def test_clink_allows_prompt_file_without_inline_prompt(monkeypatch, tmp_p
 
 
 @pytest.mark.asyncio
+async def test_clink_prompt_file_keeps_user_turn_for_continuation(monkeypatch, tmp_path):
+    """A prompt.txt-only call must still record the user turn in conversation memory."""
+    from utils import conversation_memory
+
+    prompt_file = tmp_path / "prompt.txt"
+    prompt_file.write_text("Review the staged diff", encoding="utf-8")
+
+    recorded: list[tuple[str, str]] = []
+    real_add_turn = conversation_memory.add_turn
+
+    def spy_add_turn(thread_id, role, content, **kwargs):
+        recorded.append((role, content))
+        return real_add_turn(thread_id, role, content, **kwargs)
+
+    monkeypatch.setattr(conversation_memory, "add_turn", spy_add_turn)
+
+    async def fake_run(**kwargs):
+        return AgentOutput(
+            parsed=ParsedCLIResponse(content="File-backed review", metadata={"model_used": "gemini-2.5-pro"}),
+            sanitized_command=["gemini", "-o", "json"],
+            returncode=0,
+            stdout='{"response": "File-backed review"}',
+            stderr="",
+            duration_seconds=0.1,
+            parser_name="gemini_json",
+            output_file_content=None,
+        )
+
+    class DummyAgent:
+        async def run(self, **kwargs):
+            return await fake_run(**kwargs)
+
+    monkeypatch.setattr("tools.clink.create_agent", lambda client: DummyAgent())
+
+    tool = CLinkTool()
+    await tool.execute({"cli_name": "gemini", "absolute_file_paths": [str(prompt_file)]})
+
+    user_turns = [content for role, content in recorded if role == "user"]
+    assert user_turns == ["Review the staged diff"]
+
+
+@pytest.mark.asyncio
 async def test_clink_tool_cancels_undelivered_job_when_initial_call_is_cancelled(monkeypatch):
     """A call aborted before the handoff must not leave an unpollable CLI running."""
     tool = CLinkTool()
