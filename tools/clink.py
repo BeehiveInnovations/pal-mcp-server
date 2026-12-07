@@ -616,15 +616,19 @@ class CLinkTool(SimpleTool):
         """Load the role prompt and assemble the final user message."""
         self._active_system_prompt = system_prompt
         try:
+            # handle_prompt_file_with_fallback() prefers prompt.txt over the inline text and
+            # then drops the file from the request, so the file body is what the CLI actually
+            # received. Remember that up front: conversation memory must record the same text
+            # even when the caller also passed an inline prompt.
+            prompt_file_supplied = any(
+                Path(file_path).name == "prompt.txt" for file_path in self.get_request_files(request)
+            )
             user_content = self.handle_prompt_file_with_fallback(request).strip()
             # An inline prompt may be omitted when the caller supplies prompt.txt, so the
             # emptiness check happens after the file fallback had a chance to provide it.
             if not user_content:
                 self._raise_tool_error("clink requires a non-empty 'prompt' when no job_id is supplied.")
-            # The file body is the user's turn. Keep it on the request so conversation
-            # memory records the request instead of an empty prompt once prompt.txt has
-            # been consumed and dropped from the file list below.
-            if not self.get_request_prompt(request).strip():
+            if prompt_file_supplied:
                 request.prompt = user_content
             # ``handle_prompt_file()`` reports updated files as ``None`` when prompt.txt was
             # the only file, leaving ``absolute_file_paths`` untouched; drop prompt.txt so

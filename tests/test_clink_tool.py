@@ -397,10 +397,15 @@ async def test_clink_prompt_file_keeps_user_turn_for_continuation(monkeypatch, t
     monkeypatch.setattr("tools.clink.create_agent", lambda client: DummyAgent())
 
     tool = CLinkTool()
-    await tool.execute({"cli_name": "gemini", "absolute_file_paths": [str(prompt_file)]})
+    for arguments in (
+        {"cli_name": "gemini", "absolute_file_paths": [str(prompt_file)]},
+        {"cli_name": "gemini", "prompt": "see prompt.txt", "absolute_file_paths": [str(prompt_file)]},
+    ):
+        recorded.clear()
+        await tool.execute(arguments)
 
-    user_turns = [content for role, content in recorded if role == "user"]
-    assert user_turns == ["Review the staged diff"]
+        user_turns = [content for role, content in recorded if role == "user"]
+        assert user_turns == ["Review the staged diff"]
 
 
 @pytest.mark.asyncio
