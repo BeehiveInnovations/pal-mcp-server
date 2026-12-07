@@ -300,6 +300,74 @@ async def test_clink_tool_job_cancel_stops_running_cli(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_clink_cancel_job_survives_cancellation_of_the_cancel_call(monkeypatch):
+    """A cancelled cancel_job call must not finalize a job whose CLI still runs."""
+    tool = CLinkTool()
+    started = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    cleanup_finished = asyncio.Event()
+    state = {"cancel_count": 0, "cleanup_interrupted": False}
+
+    class SlowCleanupAgent:
+        async def run(self, **kwargs):
+            started.set()
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                state["cancel_count"] += 1
+                cleanup_started.set()
+                try:
+                    # Stand-in for a slow process-tree teardown (taskkill, job object).
+                    await release_cleanup.wait()
+                except asyncio.CancelledError:
+                    state["cleanup_interrupted"] = True
+                    raise
+                cleanup_finished.set()
+                raise
+
+    monkeypatch.setattr("tools.clink.create_agent", lambda client: SlowCleanupAgent())
+
+    launched = await tool.execute({"prompt": "Review", "cli_name": "gemini", "role": "default", "wait_seconds": 0})
+    job_id = json.loads(launched[0].text)["metadata"]["job_id"]
+    await asyncio.wait_for(started.wait(), timeout=5)
+
+    job = tool._jobs[job_id]
+    cancel_task = asyncio.create_task(tool.execute({"job_id": job_id, "cancel_job": True}))
+    await asyncio.wait_for(cleanup_started.wait(), timeout=5)
+
+    # The MCP client gives up on the cancel request while the cleanup is still running.
+    cancel_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancel_task
+
+    # The caller's cancellation must neither finalize the job nor be forwarded to the
+    # job task, which is still tearing the CLI down.
+    assert job.finalized is False
+    assert job.final_response_json is None
+    assert state["cancel_count"] == 1
+    assert state["cleanup_interrupted"] is False
+
+    release_cleanup.set()
+    await asyncio.wait_for(cleanup_finished.wait(), timeout=5)
+    for _ in range(100):
+        if job.finalized:
+            break
+        await asyncio.sleep(0.01)
+
+    # The deferred finalizer wrote the cancelled result only after the teardown ended.
+    assert state["cleanup_interrupted"] is False
+    assert state["cancel_count"] == 1
+    assert job.finalized is True
+    assert job.cancelled is True
+
+    cached = json.loads((await tool.execute({"job_id": job_id, "wait_seconds": 0}))[0].text)
+    assert cached["status"] == "success"
+    assert cached["metadata"]["cancelled"] is True
+    assert "was cancelled" in cached["content"]
+
+
+@pytest.mark.asyncio
 async def test_clink_tool_rejects_unknown_job_id():
     from tools.shared.exceptions import ToolExecutionError
 

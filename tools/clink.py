@@ -94,6 +94,9 @@ class _CLinkJob:
     finalized: bool = False
     cancelled: bool = False
     completed_at: float | None = None
+    # Set while a cancellation is being processed so a deferred finalizer knows
+    # whether the handle must be dropped (undelivered job) or kept for polling.
+    discard_on_cancel: bool = False
 
 
 class CLinkRequest(BaseModel):
@@ -378,18 +381,9 @@ class CLinkTool(SimpleTool):
 
         return await self._await_job(job, request.wait_seconds)
 
-    async def _cancel_job(self, job: _CLinkJob) -> list[TextContent]:
+    def _finalize_cancelled_job(self, job: _CLinkJob) -> list[TextContent]:
+        """Record the cancellation outcome for a job whose CLI already stopped."""
         job.cancelled = True
-        task = job.task
-        if task is not None and not task.done():
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-            except Exception:
-                logger.debug("Background clink job %s raised while cancelling", job.job_id, exc_info=True)
-
         if not job.finalized:
             job.finalized = True
             job.completed_at = time.monotonic()
@@ -405,6 +399,63 @@ class CLinkTool(SimpleTool):
         job.final_response_json = output.model_dump_json()
         job.final_error_json = None
         return [TextContent(type="text", text=job.final_response_json)]
+
+    def _finalize_cancelled_job_when_done(self, job: _CLinkJob, task: asyncio.Task[None], *, discard: bool) -> None:
+        """Finish a cancellation only after the CLI teardown really completed.
+
+        The ``cancel_job`` call itself can be cancelled (host deadline, client
+        disconnect). Finalizing at that point would cache a cancelled result while the
+        CLI process tree may still be alive, so the finalization is attached to the job
+        task instead and runs once the teardown is done.
+        """
+
+        def _on_job_done(done_task: asyncio.Task[None]) -> None:
+            if not done_task.cancelled():
+                # Retrieve the exception so a failing teardown is not reported as unhandled.
+                done_task.exception()
+            self._finalize_cancelled_job(job)
+            if discard:
+                self._jobs.pop(job.job_id, None)
+
+        task.add_done_callback(_on_job_done)
+
+    async def _shutdown_job_task(self, job: _CLinkJob) -> bool:
+        """Cancel the job task and wait for its CLI cleanup to finish.
+
+        Returns once the CLI process tree is gone, so the caller may finalize the job.
+        If the calling coroutine is cancelled first, the deferred finalizer is armed and
+        the cancellation is re-raised: the job is never finalized early.
+        """
+        already_cancelling = job.cancelled
+        job.cancelled = True
+        task = job.task
+        if task is None or task.done():
+            return True
+
+        if not already_cancelling:
+            # A second cancel() would be injected into the cleanup coroutine and could
+            # abort the process-tree teardown halfway through.
+            task.cancel()
+
+        try:
+            # shield(): a cancellation of this call must not propagate into the job task
+            # (nor cut the await short) before the CLI process tree is torn down.
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.done():
+                # The job task finished cancelling: the teardown ran to completion.
+                return True
+            self._finalize_cancelled_job_when_done(job, task, discard=job.discard_on_cancel)
+            raise
+        except Exception:
+            logger.debug("Background clink job %s raised while cancelling", job.job_id, exc_info=True)
+
+        return True
+
+    async def _cancel_job(self, job: _CLinkJob) -> list[TextContent]:
+        job.discard_on_cancel = False
+        await self._shutdown_job_task(job)
+        return self._finalize_cancelled_job(job)
 
     async def _await_job(
         self,
@@ -428,6 +479,10 @@ class CLinkTool(SimpleTool):
             except asyncio.TimeoutError:
                 pass
             except asyncio.CancelledError:
+                if job.cancelled and job.task is not None and job.task.done():
+                    # The job was cancelled and its cleanup already finished; report the
+                    # cached cancellation instead of a stale cancellation error.
+                    return self._finalize_cancelled_job(job)
                 # The caller was cancelled before the wait expired (for example the host
                 # deadline is shorter than the default wait). shield() keeps the job
                 # alive, but on the first call the job_id has not been delivered yet, so
@@ -445,19 +500,9 @@ class CLinkTool(SimpleTool):
 
     async def _abandon_job(self, job: _CLinkJob) -> None:
         """Cancel a detached job whose job_id was never handed to the caller."""
-        job.cancelled = True
-        task = job.task
-        if task is not None and not task.done():
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-            except Exception:
-                logger.debug("Undelivered clink job %s raised while cancelling", job.job_id, exc_info=True)
-
-        job.finalized = True
-        job.completed_at = time.monotonic()
+        job.discard_on_cancel = True
+        await self._shutdown_job_task(job)
+        self._finalize_cancelled_job(job)
         self._jobs.pop(job.job_id, None)
 
     def _job_result_payload(self, job: _CLinkJob) -> list[TextContent]:
