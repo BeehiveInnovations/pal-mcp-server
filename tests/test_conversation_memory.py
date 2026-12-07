@@ -19,6 +19,7 @@ from utils.conversation_memory import (
     add_turn,
     build_conversation_history,
     create_thread,
+    discard_last_user_turn,
     get_thread,
     replace_last_user_turn,
 )
@@ -843,6 +844,41 @@ class TestReplaceLastUserTurn:
 
     def test_returns_false_for_unknown_thread(self):
         assert replace_last_user_turn("00000000-0000-4000-8000-000000000000", "file body") is False
+
+
+class TestDiscardLastUserTurn:
+    """Tests for rolling back a user turn whose request was rejected."""
+
+    def test_discards_matching_newest_user_turn(self):
+        thread_id = create_thread("clink", {"prompt": "First question"})
+        assert add_turn(thread_id, "user", "First question")
+        assert add_turn(thread_id, "assistant", "First answer")
+        assert add_turn(thread_id, "user", "rejected prompt", files=["/tmp/rejected.py"])
+
+        discarded = discard_last_user_turn(thread_id, expected_content="rejected prompt")
+
+        assert discarded is True
+        turns = get_thread(thread_id).turns
+        assert [turn.content for turn in turns] == ["First question", "First answer"]
+
+    def test_keeps_turn_when_expected_content_differs(self):
+        thread_id = create_thread("clink", {"prompt": "First question"})
+        assert add_turn(thread_id, "user", "First question")
+        assert add_turn(thread_id, "user", "rejected prompt")
+
+        assert discard_last_user_turn(thread_id, expected_content="another prompt") is False
+        assert get_thread(thread_id).turns[-1].content == "rejected prompt"
+
+    def test_returns_false_when_newest_turn_is_assistant(self):
+        thread_id = create_thread("clink", {"prompt": "First question"})
+        assert add_turn(thread_id, "user", "First question")
+        assert add_turn(thread_id, "assistant", "First answer")
+
+        assert discard_last_user_turn(thread_id) is False
+        assert [turn.content for turn in get_thread(thread_id).turns] == ["First question", "First answer"]
+
+    def test_returns_false_for_unknown_thread(self):
+        assert discard_last_user_turn("00000000-0000-4000-8000-000000000000") is False
 
 
 if __name__ == "__main__":

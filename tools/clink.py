@@ -290,56 +290,66 @@ class CLinkTool(SimpleTool):
 
         self._current_arguments = arguments
 
-        path_error = self._validate_file_paths(request)
-        if path_error:
-            self._raise_tool_error(path_error)
-
-        selected_cli = request.cli_name or self._default_cli_name
-        if not selected_cli:
-            self._raise_tool_error("No CLI clients are configured for clink.")
-
-        try:
-            client_config = self._registry.get_client(selected_cli)
-        except KeyError as exc:
-            self._raise_tool_error(str(exc))
-
-        try:
-            role_config = client_config.get_role(request.role)
-        except KeyError as exc:
-            self._raise_tool_error(str(exc))
-
-        images = self.get_request_images(request)
         continuation_id = self.get_request_continuation_id(request)
-
-        self._model_context = arguments.get("_model_context")
-
-        system_prompt_text = role_config.prompt_path.read_text(encoding="utf-8")
-        include_system_prompt = not self._use_external_system_prompt(client_config)
-
-        # ``prompt.txt`` wins over the inline text and reconstruct_thread_context() only
-        # records a user turn for a non-empty inline prompt, so remember what the caller
-        # actually supplied before the file is consumed below.
-        prompt_file_supplied = any(
-            Path(file_path).name == "prompt.txt" for file_path in self.get_request_files(request)
-        )
-        raw_inline_prompt = (
-            arguments["_original_user_prompt"] if "_original_user_prompt" in arguments else (request.prompt or "")
-        )
+        # reconstruct_thread_context() records the caller's inline prompt as a user turn before
+        # this tool runs; a continuation rejected below must not leave that turn behind.
+        recorded_inline_prompt = arguments["_original_user_prompt"] if "_original_user_prompt" in arguments else ""
 
         try:
-            prompt_text = await self._prepare_prompt_for_role(
-                request,
-                role_config,
-                system_prompt=system_prompt_text,
-                include_system_prompt=include_system_prompt,
-                raw_inline_prompt=raw_inline_prompt,
+            path_error = self._validate_file_paths(request)
+            if path_error:
+                self._raise_tool_error(path_error)
+
+            selected_cli = request.cli_name or self._default_cli_name
+            if not selected_cli:
+                self._raise_tool_error("No CLI clients are configured for clink.")
+
+            try:
+                client_config = self._registry.get_client(selected_cli)
+            except KeyError as exc:
+                self._raise_tool_error(str(exc))
+
+            try:
+                role_config = client_config.get_role(request.role)
+            except KeyError as exc:
+                self._raise_tool_error(str(exc))
+
+            images = self.get_request_images(request)
+
+            self._model_context = arguments.get("_model_context")
+
+            system_prompt_text = role_config.prompt_path.read_text(encoding="utf-8")
+            include_system_prompt = not self._use_external_system_prompt(client_config)
+
+            # ``prompt.txt`` wins over the inline text and reconstruct_thread_context() only
+            # records a user turn for a non-empty inline prompt, so remember what the caller
+            # actually supplied before the file is consumed below.
+            prompt_file_supplied = any(
+                Path(file_path).name == "prompt.txt" for file_path in self.get_request_files(request)
             )
-        except ToolExecutionError:
-            # Prompt validation already produced a structured tool error.
+            raw_inline_prompt = (
+                arguments["_original_user_prompt"] if "_original_user_prompt" in arguments else (request.prompt or "")
+            )
+
+            try:
+                prompt_text = await self._prepare_prompt_for_role(
+                    request,
+                    role_config,
+                    system_prompt=system_prompt_text,
+                    include_system_prompt=include_system_prompt,
+                    raw_inline_prompt=raw_inline_prompt,
+                )
+            except ToolExecutionError:
+                # Prompt validation already produced a structured tool error.
+                raise
+            except Exception as exc:
+                logger.exception("Failed to prepare clink prompt")
+                self._raise_tool_error(f"Failed to prepare prompt: {exc}")
+        except Exception:
+            # Nothing was started, so drop the turn the host recorded for this request.
+            if continuation_id and recorded_inline_prompt:
+                self._discard_rejected_user_turn(continuation_id, recorded_inline_prompt)
             raise
-        except Exception as exc:
-            logger.exception("Failed to prepare clink prompt")
-            self._raise_tool_error(f"Failed to prepare prompt: {exc}")
 
         # prompt.txt is consumed while assembling the message; keep it out of the job's
         # file references so the CLI is not asked to read it again.
@@ -704,10 +714,21 @@ class CLinkTool(SimpleTool):
                 # were the new user turn. Read the file explicitly and reject it instead.
                 prompt_content, updated_files = self.handle_prompt_file(self.get_request_files(request))
                 if not (prompt_content or "").strip():
-                    self._raise_tool_error(
-                        "clink could not read a non-empty prompt from 'prompt.txt'; refusing to "
-                        "reuse the reconstructed conversation history as the prompt."
-                    )
+                    if self.get_request_continuation_id(request) or (
+                        "=== CONVERSATION HISTORY" in reconstructed_prompt
+                    ):
+                        self._raise_tool_error(
+                            "clink could not read a non-empty prompt from 'prompt.txt'; refusing to "
+                            "reuse the reconstructed conversation history as the prompt."
+                        )
+                    # A fresh call still has its own prompt: an unreadable prompt.txt must not
+                    # discard it, so fall back to the inline text.
+                    prompt_content = self.get_request_prompt(request)
+                    if not (prompt_content or "").strip():
+                        self._raise_tool_error(
+                            "clink could not read a non-empty prompt from 'prompt.txt' and no "
+                            "inline 'prompt' was supplied."
+                        )
                 size_check = self.check_prompt_size(self.get_prompt_content_for_size_validation(prompt_content))
                 if size_check:
                     self._raise_tool_error(ToolOutput(**size_check).model_dump_json())
@@ -778,6 +799,15 @@ class CLinkTool(SimpleTool):
             # prompt.txt wins over the inline text that is already in the history block.
             remainder = remainder[len(inline) :]
         return f"{prefix}{marker}{file_body}{remainder}"
+
+    def _discard_rejected_user_turn(self, continuation_id: str, expected_content: str) -> None:
+        """Drop the user turn the host recorded for a continuation that was rejected."""
+        try:
+            from utils.conversation_memory import discard_last_user_turn
+
+            discard_last_user_turn(continuation_id, expected_content=expected_content)
+        except Exception:
+            logger.debug("Failed to drop rejected user turn for %s", continuation_id, exc_info=True)
 
     def _record_continuation_user_turn(
         self, continuation_id: str, content: str, files: list[str], *, raw_inline_prompt: str = ""

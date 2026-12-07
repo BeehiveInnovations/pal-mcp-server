@@ -768,3 +768,105 @@ async def test_clink_continuation_prompt_file_replaces_inline_turn(tmp_path, mon
     assert replaced_turn.content == "Follow-up from file"
     assert not replaced_turn.files
     assert turns[-1].role == "assistant"
+
+
+@pytest.mark.asyncio
+async def test_clink_fresh_call_uses_inline_prompt_when_prompt_file_is_unreadable(tmp_path, monkeypatch):
+    """An unreadable prompt.txt must not discard the inline prompt of a fresh call."""
+    prompt_file = tmp_path / "prompt.txt"
+    prompt_file.write_text("unused", encoding="utf-8")
+
+    def broken_read(_path):
+        raise OSError("permission denied")
+
+    monkeypatch.setattr("tools.shared.base_tool.read_file_content", broken_read)
+
+    captured: dict = {}
+
+    async def fake_run(**kwargs):
+        captured.update(kwargs)
+        return AgentOutput(
+            parsed=ParsedCLIResponse(content="Inline review", metadata={"model_used": "gemini-2.5-pro"}),
+            sanitized_command=["gemini", "-o", "json"],
+            returncode=0,
+            stdout='{"response": "Inline review"}',
+            stderr="",
+            duration_seconds=0.1,
+            parser_name="gemini_json",
+            output_file_content=None,
+        )
+
+    class DummyAgent:
+        async def run(self, **kwargs):
+            return await fake_run(**kwargs)
+
+    monkeypatch.setattr("tools.clink.create_agent", lambda client: DummyAgent())
+
+    results = await CLinkTool().execute(
+        {
+            "prompt": "Review the diff",
+            "cli_name": "gemini",
+            "role": "default",
+            "absolute_file_paths": [str(prompt_file)],
+        }
+    )
+
+    payload = json.loads(results[0].text)
+    assert payload["status"] in {"success", "continuation_available"}
+    assert "Review the diff" in captured["prompt"]
+    assert captured["files"] == []
+
+
+@pytest.mark.asyncio
+async def test_clink_rejected_continuation_leaves_thread_history_untouched(tmp_path, monkeypatch):
+    """A rejected continuation must not leave the recorded user turn in the thread."""
+    from server import reconstruct_thread_context
+    from tools.shared.exceptions import ToolExecutionError
+    from utils.conversation_memory import add_turn, create_thread, get_thread
+    from utils.model_context import ModelContext
+
+    thread_id = create_thread("clink", {"prompt": "First question"})
+    assert add_turn(thread_id, "user", "First question")
+    assert add_turn(thread_id, "assistant", "First answer")
+
+    def fail_create_agent(client):
+        raise AssertionError("clink must not start a job for a rejected continuation")
+
+    monkeypatch.setattr("tools.clink.create_agent", fail_create_agent)
+
+    # (a) Whitespace-only prompt without prompt.txt: rejected, and the turn it recorded is gone.
+    enhanced = await reconstruct_thread_context(
+        {
+            "continuation_id": thread_id,
+            "prompt": "   ",
+            "cli_name": "gemini",
+            "role": "default",
+            "_model_context": ModelContext("gemini-2.5-flash"),
+        }
+    )
+    with pytest.raises(ToolExecutionError):
+        await CLinkTool().execute(enhanced)
+    assert [turn.content for turn in get_thread(thread_id).turns] == ["First question", "First answer"]
+
+    # (b) Inline pointer plus an unreadable prompt.txt: rejected, turn rolled back again.
+    prompt_file = tmp_path / "prompt.txt"
+    prompt_file.write_text("unused", encoding="utf-8")
+
+    def broken_read(_path):
+        raise OSError("permission denied")
+
+    monkeypatch.setattr("tools.shared.base_tool.read_file_content", broken_read)
+
+    enhanced = await reconstruct_thread_context(
+        {
+            "continuation_id": thread_id,
+            "prompt": "see prompt.txt",
+            "absolute_file_paths": [str(prompt_file)],
+            "cli_name": "gemini",
+            "role": "default",
+            "_model_context": ModelContext("gemini-2.5-flash"),
+        }
+    )
+    with pytest.raises(ToolExecutionError):
+        await CLinkTool().execute(enhanced)
+    assert [turn.content for turn in get_thread(thread_id).turns] == ["First question", "First answer"]

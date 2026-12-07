@@ -446,6 +446,46 @@ def replace_last_user_turn(
         return False
 
 
+def discard_last_user_turn(thread_id: str, *, expected_content: Optional[str] = None) -> bool:
+    """Remove the newest user turn from an existing thread.
+
+    The host records the caller's inline prompt as a user turn before a tool runs, so a
+    request that is rejected while its input is resolved (for example an unreadable
+    ``prompt.txt``) would otherwise leave that turn behind and pollute every later
+    continuation.
+
+    Args:
+        thread_id: UUID of the conversation thread.
+        expected_content: When given, the turn is only dropped if its current content
+            matches this value, which keeps the removal from deleting an unrelated turn.
+
+    Returns:
+        bool: ``True`` when the turn was dropped, ``False`` when the thread is missing,
+        the newest turn is not a user turn, or its content does not match.
+    """
+    context = get_thread(thread_id)
+    if not context or not context.turns:
+        return False
+
+    last_turn = context.turns[-1]
+    if last_turn.role != "user":
+        return False
+    if expected_content is not None and last_turn.content != expected_content:
+        return False
+
+    context.turns.pop()
+    context.last_updated_at = datetime.now(timezone.utc).isoformat()
+
+    try:
+        storage = get_storage()
+        key = f"thread:{thread_id}"
+        storage.setex(key, CONVERSATION_TIMEOUT_SECONDS, context.model_dump_json())  # Refresh TTL
+        return True
+    except Exception as e:
+        logger.debug(f"[FLOW] Failed to drop last user turn from storage: {type(e).__name__}")
+        return False
+
+
 def get_thread_chain(thread_id: str, max_depth: int = 20) -> list[ThreadContext]:
     """
     Traverse the parent chain to get all threads in conversation sequence.
