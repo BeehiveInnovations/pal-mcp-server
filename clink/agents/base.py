@@ -35,10 +35,15 @@ _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
 _PROCESS_SET_QUOTA = 0x0100
 _PROCESS_TERMINATE = 0x0001
+# The CLI starts suspended so nothing it spawns can escape the job before assignment.
+_CREATE_SUSPENDED = 0x00000004
+_TH32CS_SNAPTHREAD = 0x00000004
+_THREAD_SUSPEND_RESUME = 0x0002
+_RESUME_THREAD_FAILED = 0xFFFFFFFF
 
 
-def _load_windows_job_api():
-    """Build the ctypes view of the Win32 job-object API.
+def _load_windows_job_api() -> dict:
+    """Build the ctypes view of the Win32 job-object and thread APIs.
 
     Declared explicitly with ``argtypes``/``restype`` so 64-bit handles are not
     truncated to C ``int`` on 64-bit Windows. Imported lazily because the module must
@@ -80,6 +85,17 @@ def _load_windows_job_api():
             ("PeakJobMemoryUsed", ctypes.c_size_t),
         ]
 
+    class ThreadEntry32(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wt.DWORD),
+            ("cntUsage", wt.DWORD),
+            ("th32ThreadID", wt.DWORD),
+            ("th32OwnerProcessID", wt.DWORD),
+            ("tpBasePri", wt.LONG),
+            ("tpDeltaPri", wt.LONG),
+            ("dwFlags", wt.DWORD),
+        ]
+
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
     kernel32.CreateJobObjectW.restype = wt.HANDLE
@@ -93,70 +109,129 @@ def _load_windows_job_api():
     kernel32.TerminateJobObject.restype = wt.BOOL
     kernel32.CloseHandle.argtypes = [wt.HANDLE]
     kernel32.CloseHandle.restype = wt.BOOL
-    return ctypes, kernel32, JobObjectExtendedLimitInformation
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+    kernel32.Thread32First.argtypes = [wt.HANDLE, ctypes.c_void_p]
+    kernel32.Thread32First.restype = wt.BOOL
+    kernel32.Thread32Next.argtypes = [wt.HANDLE, ctypes.c_void_p]
+    kernel32.Thread32Next.restype = wt.BOOL
+    kernel32.OpenThread.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    kernel32.OpenThread.restype = wt.HANDLE
+    kernel32.ResumeThread.argtypes = [wt.HANDLE]
+    kernel32.ResumeThread.restype = wt.DWORD
+
+    return {
+        "ctypes": ctypes,
+        "kernel32": kernel32,
+        "extended_limit_information": JobObjectExtendedLimitInformation,
+        "thread_entry": ThreadEntry32,
+        "invalid_handle_value": ctypes.c_void_p(-1).value,
+    }
 
 
 class _WindowsJobObject:
-    """Keep a spawned CLI inside a kill-on-close Windows job object.
+    """Keep the spawned CLI inside a kill-on-close Windows job object.
 
     ``taskkill /F /T /PID <wrapper>`` can only walk the tree from a live root pid, so a
     wrapper that exits while its CLI child keeps the inherited pipes open leaves that
     child unreachable. A job object tracks its members itself, so terminating the job
     still reaches the descendant after the wrapper is gone.
+
+    The job is created *before* the CLI starts and the CLI starts suspended, so nothing
+    it spawns can escape the job in the window between creation and assignment.
     """
 
-    def __init__(self, handle, kernel32) -> None:
+    def __init__(self, handle, api: dict) -> None:
         self._handle = handle
-        self._kernel32 = kernel32
+        self._api = api
+
+    @property
+    def _kernel32(self):
+        return self._api["kernel32"]
 
     @classmethod
-    def attach(cls, process) -> _WindowsJobObject | None:
-        """Assign ``process`` to a fresh job object, or return ``None`` on any failure."""
+    def create(cls) -> _WindowsJobObject | None:
+        """Create a kill-on-close job object, or return ``None`` on any failure."""
         if os.name != "nt":
-            return None
-        pid = getattr(process, "pid", None)
-        if not isinstance(pid, int) or pid <= 0:
             return None
 
         try:
-            ctypes, kernel32, extended_limit_information = _load_windows_job_api()
+            api = _load_windows_job_api()
         except (ImportError, OSError, AttributeError):  # pragma: no cover - Windows only
             logger.debug("Windows job objects are unavailable; falling back to taskkill", exc_info=True)
             return None
 
+        ctypes = api["ctypes"]
+        kernel32 = api["kernel32"]
         job = kernel32.CreateJobObjectW(None, None)
         if not job:  # pragma: no cover - Windows only
             logger.debug("CreateJobObjectW failed; falling back to taskkill")
             return None
 
-        def abandon(reason: str) -> None:  # pragma: no cover - Windows only
-            kernel32.CloseHandle(job)
-            logger.debug("Windows job object setup failed at %s; falling back to taskkill", reason)
-
-        info = extended_limit_information()
+        info = api["extended_limit_information"]()
         info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        if not kernel32.SetInformationJobObject(
+        configured = kernel32.SetInformationJobObject(
             job,
             _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
             ctypes.byref(info),
             ctypes.sizeof(info),
-        ):  # pragma: no cover - Windows only
-            abandon("SetInformationJobObject")
+        )
+        if not configured:  # pragma: no cover - Windows only
+            kernel32.CloseHandle(job)
+            logger.debug("SetInformationJobObject failed; falling back to taskkill")
             return None
 
+        return cls(job, api)
+
+    def assign(self, pid: int) -> bool:
+        """Move an already started (suspended) process into the job."""
+        handle = self._handle
+        if not handle or os.name != "nt":  # pragma: no cover - defensive
+            return False
+        kernel32 = self._kernel32
         process_handle = kernel32.OpenProcess(_PROCESS_SET_QUOTA | _PROCESS_TERMINATE, False, pid)
         if not process_handle:  # pragma: no cover - Windows only
-            abandon("OpenProcess")
-            return None
+            logger.debug("OpenProcess failed for CLI process %s", pid)
+            return False
         try:
-            assigned = kernel32.AssignProcessToJobObject(job, process_handle)
+            return bool(kernel32.AssignProcessToJobObject(handle, process_handle))
         finally:
             kernel32.CloseHandle(process_handle)
-        if not assigned:  # pragma: no cover - Windows only
-            abandon("AssignProcessToJobObject")
-            return None
 
-        return cls(job, kernel32)
+    def resume_process(self, pid: int) -> bool:
+        """Resume the primary thread of a process started with CREATE_SUSPENDED."""
+        if os.name != "nt":  # pragma: no cover - defensive
+            return False
+        api = self._api
+        ctypes = api["ctypes"]
+        kernel32 = api["kernel32"]
+        snapshot = kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPTHREAD, 0)
+        if not snapshot or snapshot == api["invalid_handle_value"]:  # pragma: no cover - Windows only
+            logger.debug("CreateToolhelp32Snapshot failed for CLI process %s", pid)
+            return False
+
+        resumed = False
+        try:
+            entry = api["thread_entry"]()
+            entry.dwSize = ctypes.sizeof(entry)
+            more_threads = kernel32.Thread32First(snapshot, ctypes.byref(entry))
+            while more_threads:
+                if entry.th32OwnerProcessID == pid:
+                    thread_handle = kernel32.OpenThread(
+                        _THREAD_SUSPEND_RESUME,
+                        False,
+                        entry.th32ThreadID,
+                    )
+                    if thread_handle:
+                        try:
+                            if kernel32.ResumeThread(thread_handle) != _RESUME_THREAD_FAILED:
+                                resumed = True
+                        finally:
+                            kernel32.CloseHandle(thread_handle)
+                more_threads = kernel32.Thread32Next(snapshot, ctypes.byref(entry))
+        finally:
+            kernel32.CloseHandle(snapshot)
+        return resumed
 
     def terminate(self) -> bool:
         """Terminate every process currently in the job."""
@@ -268,15 +343,54 @@ class BaseCLIAgent:
         if cwd:
             self._logger.debug("Working directory: %s", cwd)
 
+        windows_job = _WindowsJobObject.create()
+
         try:
             process = await asyncio.create_subprocess_exec(
                 *command_with_output_flag,
-                **self._subprocess_kwargs(cwd=cwd, limit=limit, env=env),
+                **self._subprocess_kwargs(
+                    cwd=cwd,
+                    limit=limit,
+                    env=env,
+                    suspend=windows_job is not None,
+                ),
             )
         except FileNotFoundError as exc:
+            if windows_job is not None:
+                windows_job.close()
             raise CLIAgentError(f"Executable not found for CLI '{self.client.name}': {exc}") from exc
+        except BaseException:
+            if windows_job is not None:
+                windows_job.close()
+            raise
 
-        windows_job = _WindowsJobObject.attach(process)
+        if windows_job is not None:
+            pid = getattr(process, "pid", None)
+            if not isinstance(pid, int) or pid <= 0:  # pragma: no cover - mocked processes
+                windows_job.close()
+                windows_job = None
+            else:
+                # The CLI was started suspended, so joining the job here still happens
+                # before it can spawn anything (no helper can escape the job).
+                assigned = windows_job.assign(pid)
+                if not windows_job.resume_process(pid):
+                    # A suspended CLI would hang until the timeout; fail fast and clean up.
+                    if assigned:
+                        windows_job.terminate()
+                    else:
+                        self._kill_direct_process(process)
+                    windows_job.close()
+                    raise CLIAgentError(
+                        f"Failed to resume the suspended CLI process for '{self.client.name}'",
+                        returncode=None,
+                    )
+                if not assigned:
+                    logger.debug(
+                        "CLI process %s could not join the Windows job object; falling back to taskkill",
+                        pid,
+                    )
+                    windows_job.close()
+                    windows_job = None
 
         try:
             stdout_bytes, stderr_bytes = await asyncio.wait_for(
@@ -367,7 +481,13 @@ class BaseCLIAgent:
         )
 
     @staticmethod
-    def _subprocess_kwargs(*, cwd: str | None, limit: int, env: dict[str, str]) -> dict[str, object]:
+    def _subprocess_kwargs(
+        *,
+        cwd: str | None,
+        limit: int,
+        env: dict[str, str],
+        suspend: bool = False,
+    ) -> dict[str, object]:
         """Build subprocess kwargs, isolating the CLI into its own process group.
 
         The CLI is usually the direct child, but users can configure a wrapper script
@@ -384,7 +504,10 @@ class BaseCLIAgent:
             "env": env,
         }
         if os.name == "nt":
-            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            flags = subprocess.CREATE_NEW_PROCESS_GROUP
+            if suspend:
+                flags |= _CREATE_SUSPENDED
+            kwargs["creationflags"] = flags
         else:
             kwargs["start_new_session"] = True
         return kwargs

@@ -206,6 +206,19 @@ def test_subprocess_isolates_cli_into_its_own_process_group(claude_agent):
         assert "creationflags" not in kwargs
 
 
+def test_subprocess_start_suspended_when_a_job_object_is_ready(claude_agent):
+    """A job-backed CLI must start suspended so no descendant can escape the job."""
+    agent, _role = claude_agent
+
+    kwargs = agent._subprocess_kwargs(cwd=None, limit=1024, env={}, suspend=True)
+
+    if os.name == "nt":
+        assert kwargs["creationflags"] == (subprocess.CREATE_NEW_PROCESS_GROUP | base_module._CREATE_SUSPENDED)
+    else:
+        assert kwargs["start_new_session"] is True
+        assert "creationflags" not in kwargs
+
+
 @pytest.mark.asyncio
 async def test_terminate_process_tree_signals_process_group_on_posix(monkeypatch, claude_agent):
     """POSIX cancellation must signal the child's group, not just the direct child."""
