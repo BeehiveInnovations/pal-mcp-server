@@ -371,7 +371,7 @@ async def test_cancelled_run_cleans_process_tree_when_direct_process_already_exi
     async def fake_create_subprocess_exec(*_args, **_kwargs):
         return process
 
-    async def fake_terminate(target):
+    async def fake_terminate(target, *, windows_job=None):
         terminated.append(target)
 
     async def fake_reap(target):
@@ -459,10 +459,17 @@ async def _assert_cancel_kills_descendants_after_wrapper_exit(tmp_path: Path) ->
             _force_kill(child_pid)
 
 
-@pytest.mark.skipif(
-    os.name == "nt",
-    reason="taskkill cannot reach descendants of an already exited wrapper on Windows",
-)
 def test_cancelled_run_kills_descendants_after_wrapper_exit(tmp_path):
-    """POSIX: an exited wrapper must not let its CLI descendant survive cancellation."""
-    asyncio.run(_assert_cancel_kills_descendants_after_wrapper_exit(tmp_path))
+    """An exited wrapper must not let its CLI descendant survive cancellation.
+
+    Uses the same standalone-loop approach as the other real-subprocess test: the
+    Windows default selector loop cannot spawn subprocesses, and Windows relies on the
+    job object rather than ``taskkill`` once the wrapper is gone.
+    """
+    policy = asyncio.get_event_loop_policy()
+    if os.name == "nt":
+        asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+    try:
+        asyncio.run(_assert_cancel_kills_descendants_after_wrapper_exit(tmp_path))
+    finally:
+        asyncio.set_event_loop_policy(policy)

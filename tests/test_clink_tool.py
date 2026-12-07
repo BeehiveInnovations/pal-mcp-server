@@ -320,6 +320,48 @@ async def test_clink_tool_requires_prompt_without_job_id():
 
 
 @pytest.mark.asyncio
+async def test_clink_allows_prompt_file_without_inline_prompt(monkeypatch, tmp_path):
+    """prompt.txt alone must satisfy the prompt, as it did before the job handoff."""
+    prompt_file = tmp_path / "prompt.txt"
+    prompt_file.write_text("Review the staged diff", encoding="utf-8")
+
+    captured: dict = {}
+
+    async def fake_run(**kwargs):
+        captured.update(kwargs)
+        return AgentOutput(
+            parsed=ParsedCLIResponse(content="File-backed review", metadata={"model_used": "gemini-2.5-pro"}),
+            sanitized_command=["gemini", "-o", "json"],
+            returncode=0,
+            stdout='{"response": "File-backed review"}',
+            stderr="",
+            duration_seconds=0.1,
+            parser_name="gemini_json",
+            output_file_content=None,
+        )
+
+    class DummyAgent:
+        async def run(self, **kwargs):
+            return await fake_run(**kwargs)
+
+    monkeypatch.setattr("tools.clink.create_agent", lambda client: DummyAgent())
+
+    tool = CLinkTool()
+    for arguments in (
+        {"cli_name": "gemini", "absolute_file_paths": [str(prompt_file)]},
+        {"cli_name": "gemini", "prompt": "", "absolute_file_paths": [str(prompt_file)]},
+    ):
+        captured.clear()
+        results = await tool.execute(arguments)
+
+        payload = json.loads(results[0].text)
+        assert payload["status"] in {"success", "continuation_available"}
+        assert "File-backed review" in payload["content"]
+        assert "Review the staged diff" in captured["prompt"]
+        assert captured["files"] == []
+
+
+@pytest.mark.asyncio
 async def test_clink_tool_cancels_undelivered_job_when_initial_call_is_cancelled(monkeypatch):
     """A call aborted before the handoff must not leave an unpollable CLI running."""
     tool = CLinkTool()

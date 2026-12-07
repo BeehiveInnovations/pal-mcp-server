@@ -30,6 +30,155 @@ CANCEL_REAP_TIMEOUT_SECONDS = 5.0
 CANCEL_WAIT_TIMEOUT_SECONDS = 1.0
 # Windows has no SIGKILL; fall back to SIGTERM there (the Windows path uses taskkill).
 _KILL_SIGNAL = getattr(signal, "SIGKILL", signal.SIGTERM)
+# Job-object flags used to keep the spawned CLI and every descendant killable.
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
+_PROCESS_SET_QUOTA = 0x0100
+_PROCESS_TERMINATE = 0x0001
+
+
+def _load_windows_job_api():
+    """Build the ctypes view of the Win32 job-object API.
+
+    Declared explicitly with ``argtypes``/``restype`` so 64-bit handles are not
+    truncated to C ``int`` on 64-bit Windows. Imported lazily because the module must
+    stay importable on POSIX.
+    """
+    import ctypes
+    import ctypes.wintypes as wt
+
+    class JobObjectBasicLimitInformation(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", wt.LARGE_INTEGER),
+            ("PerJobUserTimeLimit", wt.LARGE_INTEGER),
+            ("LimitFlags", wt.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wt.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wt.DWORD),
+            ("SchedulingClass", wt.DWORD),
+        ]
+
+    class IoCounters(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class JobObjectExtendedLimitInformation(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", JobObjectBasicLimitInformation),
+            ("IoInfo", IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+    kernel32.CreateJobObjectW.restype = wt.HANDLE
+    kernel32.SetInformationJobObject.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD]
+    kernel32.SetInformationJobObject.restype = wt.BOOL
+    kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    kernel32.OpenProcess.restype = wt.HANDLE
+    kernel32.AssignProcessToJobObject.argtypes = [wt.HANDLE, wt.HANDLE]
+    kernel32.AssignProcessToJobObject.restype = wt.BOOL
+    kernel32.TerminateJobObject.argtypes = [wt.HANDLE, wt.UINT]
+    kernel32.TerminateJobObject.restype = wt.BOOL
+    kernel32.CloseHandle.argtypes = [wt.HANDLE]
+    kernel32.CloseHandle.restype = wt.BOOL
+    return ctypes, kernel32, JobObjectExtendedLimitInformation
+
+
+class _WindowsJobObject:
+    """Keep a spawned CLI inside a kill-on-close Windows job object.
+
+    ``taskkill /F /T /PID <wrapper>`` can only walk the tree from a live root pid, so a
+    wrapper that exits while its CLI child keeps the inherited pipes open leaves that
+    child unreachable. A job object tracks its members itself, so terminating the job
+    still reaches the descendant after the wrapper is gone.
+    """
+
+    def __init__(self, handle, kernel32) -> None:
+        self._handle = handle
+        self._kernel32 = kernel32
+
+    @classmethod
+    def attach(cls, process) -> _WindowsJobObject | None:
+        """Assign ``process`` to a fresh job object, or return ``None`` on any failure."""
+        if os.name != "nt":
+            return None
+        pid = getattr(process, "pid", None)
+        if not isinstance(pid, int) or pid <= 0:
+            return None
+
+        try:
+            ctypes, kernel32, extended_limit_information = _load_windows_job_api()
+        except (ImportError, OSError, AttributeError):  # pragma: no cover - Windows only
+            logger.debug("Windows job objects are unavailable; falling back to taskkill", exc_info=True)
+            return None
+
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:  # pragma: no cover - Windows only
+            logger.debug("CreateJobObjectW failed; falling back to taskkill")
+            return None
+
+        def abandon(reason: str) -> None:  # pragma: no cover - Windows only
+            kernel32.CloseHandle(job)
+            logger.debug("Windows job object setup failed at %s; falling back to taskkill", reason)
+
+        info = extended_limit_information()
+        info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not kernel32.SetInformationJobObject(
+            job,
+            _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        ):  # pragma: no cover - Windows only
+            abandon("SetInformationJobObject")
+            return None
+
+        process_handle = kernel32.OpenProcess(_PROCESS_SET_QUOTA | _PROCESS_TERMINATE, False, pid)
+        if not process_handle:  # pragma: no cover - Windows only
+            abandon("OpenProcess")
+            return None
+        try:
+            assigned = kernel32.AssignProcessToJobObject(job, process_handle)
+        finally:
+            kernel32.CloseHandle(process_handle)
+        if not assigned:  # pragma: no cover - Windows only
+            abandon("AssignProcessToJobObject")
+            return None
+
+        return cls(job, kernel32)
+
+    def terminate(self) -> bool:
+        """Terminate every process currently in the job."""
+        handle = self._handle
+        if not handle:  # pragma: no cover - defensive
+            return False
+        try:
+            return bool(self._kernel32.TerminateJobObject(handle, 1))
+        except Exception:  # pragma: no cover - best effort cleanup
+            logger.debug("TerminateJobObject failed for the cancelled CLI", exc_info=True)
+            return False
+
+    def close(self) -> None:
+        """Release the job handle; kill-on-close drops any surviving descendant."""
+        handle = self._handle
+        self._handle = None
+        if not handle:  # pragma: no cover - defensive
+            return
+        try:
+            self._kernel32.CloseHandle(handle)
+        except Exception:  # pragma: no cover - best effort cleanup
+            logger.debug("CloseHandle failed for the CLI job object", exc_info=True)
 
 
 @dataclass
@@ -127,6 +276,8 @@ class BaseCLIAgent:
         except FileNotFoundError as exc:
             raise CLIAgentError(f"Executable not found for CLI '{self.client.name}': {exc}") from exc
 
+        windows_job = _WindowsJobObject.attach(process)
+
         try:
             stdout_bytes, stderr_bytes = await asyncio.wait_for(
                 process.communicate(prompt.encode("utf-8")),
@@ -149,9 +300,14 @@ class BaseCLIAgent:
             # can exit while the CLI it spawned keeps the inherited stdout/stderr pipes
             # open, leaving ``communicate()`` blocked and the descendant running (and
             # billing) unnoticed.
-            await self._terminate_process_tree(process)
+            await self._terminate_process_tree(process, windows_job=windows_job)
             await self._reap_cancelled_process(process)
             raise
+        finally:
+            # Closing the job handle also kills anything still inside it, so a wrapper
+            # that already exited cannot leave its CLI child behind.
+            if windows_job is not None:
+                windows_job.close()
 
         duration = time.monotonic() - start_time
         return_code = process.returncode
@@ -233,22 +389,32 @@ class BaseCLIAgent:
             kwargs["start_new_session"] = True
         return kwargs
 
-    async def _terminate_process_tree(self, process: asyncio.subprocess.Process) -> None:
+    async def _terminate_process_tree(
+        self,
+        process: asyncio.subprocess.Process,
+        *,
+        windows_job: _WindowsJobObject | None = None,
+    ) -> None:
         """Kill the CLI and any descendant it spawned.
 
         ``process.kill()`` only signals the direct child. When a wrapper script started
         the real CLI as its own child, that child survives and keeps running, so the
         whole process group (POSIX) or process tree (Windows) is terminated instead.
 
-        Group cleanup is attempted even when the direct child already exited, because a
-        descendant that inherited the CLI pipes outlives its parent and stays reachable
-        through the process group rooted at the original pid.
+        Cleanup is attempted even when the direct child already exited, because a
+        descendant that inherited the CLI pipes outlives its parent: on POSIX it stays
+        reachable through the process group rooted at the original pid, and on Windows it
+        is tracked by the ``windows_job`` object created when the CLI was spawned.
         """
         pid = getattr(process, "pid", None)
 
         if os.name == "nt":
             killed_tree = False
-            if isinstance(pid, int) and pid > 0:
+            if windows_job is not None:
+                # The job keeps tracking descendants after the wrapper exits, unlike
+                # taskkill /T which needs a live root pid.
+                killed_tree = windows_job.terminate()
+            if not killed_tree and isinstance(pid, int) and pid > 0:
                 try:
                     result = await asyncio.to_thread(
                         subprocess.run,
