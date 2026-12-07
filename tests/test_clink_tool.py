@@ -870,3 +870,107 @@ async def test_clink_rejected_continuation_leaves_thread_history_untouched(tmp_p
     with pytest.raises(ToolExecutionError):
         await CLinkTool().execute(enhanced)
     assert [turn.content for turn in get_thread(thread_id).turns] == ["First question", "First answer"]
+
+
+@pytest.mark.asyncio
+async def test_clink_fresh_prompt_containing_history_marker_is_not_treated_as_continuation(tmp_path, monkeypatch):
+    """A fresh prompt may mention the history marker without being reconstructed history."""
+    marker_prompt = "Summarize this: === CONVERSATION HISTORY is just a heading"
+
+    prompt_file = tmp_path / "prompt.txt"
+    prompt_file.write_text("File body wins", encoding="utf-8")
+
+    captured: dict = {}
+
+    async def fake_run(**kwargs):
+        captured.update(kwargs)
+        return AgentOutput(
+            parsed=ParsedCLIResponse(content="Handled", metadata={"model_used": "gemini-2.5-pro"}),
+            sanitized_command=["gemini", "-o", "json"],
+            returncode=0,
+            stdout='{"response": "Handled"}',
+            stderr="",
+            duration_seconds=0.1,
+            parser_name="gemini_json",
+            output_file_content=None,
+        )
+
+    class DummyAgent:
+        async def run(self, **kwargs):
+            return await fake_run(**kwargs)
+
+    monkeypatch.setattr("tools.clink.create_agent", lambda client: DummyAgent())
+
+    tool = CLinkTool()
+
+    # (a) prompt.txt wins: the inline marker text is just caller text, never merged as history.
+    await tool.execute(
+        {
+            "prompt": marker_prompt,
+            "cli_name": "gemini",
+            "role": "default",
+            "absolute_file_paths": [str(prompt_file)],
+        }
+    )
+    assert "=== USER REQUEST ===\nFile body wins" in captured["prompt"]
+    assert "Summarize this" not in captured["prompt"]
+    assert captured["files"] == []
+
+    # (b) unreadable prompt.txt: fall back to the inline prompt that happens to contain the marker.
+    def broken_read(_path):
+        raise OSError("permission denied")
+
+    monkeypatch.setattr("tools.shared.base_tool.read_file_content", broken_read)
+    captured.clear()
+
+    await tool.execute(
+        {
+            "prompt": marker_prompt,
+            "cli_name": "gemini",
+            "role": "default",
+            "absolute_file_paths": [str(prompt_file)],
+        }
+    )
+    assert "Summarize this" in captured["prompt"]
+    assert captured["files"] == []
+
+
+@pytest.mark.asyncio
+async def test_clink_cancel_after_completion_returns_cached_result(monkeypatch):
+    """Cancelling a handle whose CLI already finished must not hide the real result."""
+    tool = CLinkTool()
+
+    async def fake_run(**kwargs):
+        return AgentOutput(
+            parsed=ParsedCLIResponse(content="Fast review finished", metadata={"model_used": "gemini-2.5-pro"}),
+            sanitized_command=["gemini", "-o", "json"],
+            returncode=0,
+            stdout='{"response": "Fast review finished"}',
+            stderr="",
+            duration_seconds=0.1,
+            parser_name="gemini_json",
+            output_file_content=None,
+        )
+
+    class DummyAgent:
+        async def run(self, **kwargs):
+            return await fake_run(**kwargs)
+
+    monkeypatch.setattr("tools.clink.create_agent", lambda client: DummyAgent())
+
+    started = await tool.execute({"prompt": "Review", "cli_name": "gemini", "role": "default", "wait_seconds": 0})
+    job_id = json.loads(started[0].text)["metadata"]["job_id"]
+
+    job = tool._jobs[job_id]
+    assert job.task is not None
+    await job.task
+    assert job.finalized is True
+
+    cancelled = json.loads((await tool.execute({"job_id": job_id, "cancel_job": True}))[0].text)
+    assert cancelled["status"] in {"success", "continuation_available"}
+    assert "Fast review finished" in cancelled["content"]
+    assert "was cancelled" not in cancelled["content"]
+    assert cancelled.get("metadata", {}).get("cancelled") is not True
+
+    polled = json.loads((await tool.execute({"job_id": job_id, "wait_seconds": 0}))[0].text)
+    assert "Fast review finished" in polled["content"]

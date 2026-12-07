@@ -412,6 +412,12 @@ class CLinkTool(SimpleTool):
 
     def _finalize_cancelled_job(self, job: _CLinkJob) -> list[TextContent]:
         """Record the cancellation outcome for a job whose CLI already stopped."""
+        if job.finalized and (job.final_response_json or job.final_error_json):
+            # The CLI finished before the cancellation landed: its result (and, for a
+            # continuation, the recorded assistant turn) already exists, so keep it
+            # instead of hiding it behind a cancellation notice.
+            return self._job_result_payload(job)
+
         job.cancelled = True
         if not job.finalized:
             job.finalized = True
@@ -456,6 +462,9 @@ class CLinkTool(SimpleTool):
         the cancellation is re-raised: the job is never finalized early.
         """
         already_cancelling = job.cancelled
+        if job.finalized:
+            # Nothing left to tear down, and the cached result must stay untouched.
+            return True
         job.cancelled = True
         task = job.task
         if task is None or task.done():
@@ -479,11 +488,22 @@ class CLinkTool(SimpleTool):
         except Exception:
             logger.debug("Background clink job %s raised while cancelling", job.job_id, exc_info=True)
 
+        if not already_cancelling and job.finalized and (job.final_response_json or job.final_error_json):
+            # The task completed before cancel() took effect: it was never a cancellation.
+            job.cancelled = False
+
         return True
 
     async def _cancel_job(self, job: _CLinkJob) -> list[TextContent]:
+        if job.finalized:
+            # A cancel that arrives after completion must return the real result: the CLI
+            # already ran and its answer is recorded in the thread.
+            return self._job_result_payload(job)
+
         job.discard_on_cancel = False
         await self._shutdown_job_task(job)
+        if job.finalized and (job.final_response_json or job.final_error_json):
+            return self._job_result_payload(job)
         return self._finalize_cancelled_job(job)
 
     async def _await_job(
@@ -707,6 +727,15 @@ class CLinkTool(SimpleTool):
             # ``prompt``; resolving prompt.txt must splice the file body in rather than throw
             # that history away.
             reconstructed_prompt = request.prompt or ""
+            # Reconstruction is a property of the call, not of the prompt text: a fresh call
+            # may legitimately contain the history marker in its own words.
+            current_arguments = getattr(self, "_current_arguments", None) or {}
+            is_continuation = bool(self.get_request_continuation_id(request))
+            has_reconstructed_history = (
+                is_continuation
+                and "_original_user_prompt" in current_arguments
+                and "=== CONVERSATION HISTORY" in reconstructed_prompt
+            )
             if prompt_file_supplied:
                 # ``handle_prompt_file_with_fallback()`` silently falls back to
                 # ``request.prompt`` when the file cannot be read, which on a continuation is
@@ -714,9 +743,7 @@ class CLinkTool(SimpleTool):
                 # were the new user turn. Read the file explicitly and reject it instead.
                 prompt_content, updated_files = self.handle_prompt_file(self.get_request_files(request))
                 if not (prompt_content or "").strip():
-                    if self.get_request_continuation_id(request) or (
-                        "=== CONVERSATION HISTORY" in reconstructed_prompt
-                    ):
+                    if is_continuation:
                         self._raise_tool_error(
                             "clink could not read a non-empty prompt from 'prompt.txt'; refusing to "
                             "reuse the reconstructed conversation history as the prompt."
@@ -738,7 +765,7 @@ class CLinkTool(SimpleTool):
                 # conversation memory must record, while the CLI receives the merged prompt.
                 request.prompt = file_body
                 user_content = file_body
-                if "=== CONVERSATION HISTORY" in reconstructed_prompt:
+                if has_reconstructed_history:
                     user_content = self._merge_prompt_file_into_history(
                         reconstructed_prompt,
                         file_body,
