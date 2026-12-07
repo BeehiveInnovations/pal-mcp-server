@@ -316,6 +316,17 @@ class CLinkTool(SimpleTool):
         system_prompt_text = role_config.prompt_path.read_text(encoding="utf-8")
         include_system_prompt = not self._use_external_system_prompt(client_config)
 
+        # A prompt.txt-only continuation turn is skipped by reconstruct_thread_context()
+        # (it only records a user turn for a non-empty inline prompt), so remember what the
+        # caller actually supplied before the file is consumed below.
+        prompt_file_supplied = any(
+            Path(file_path).name == "prompt.txt" for file_path in self.get_request_files(request)
+        )
+        raw_inline_prompt = (
+            arguments["_original_user_prompt"] if "_original_user_prompt" in arguments else (request.prompt or "")
+        )
+        inline_prompt_was_empty = not (raw_inline_prompt or "").strip()
+
         try:
             prompt_text = await self._prepare_prompt_for_role(
                 request,
@@ -333,6 +344,9 @@ class CLinkTool(SimpleTool):
         # prompt.txt is consumed while assembling the message; keep it out of the job's
         # file references so the CLI is not asked to read it again.
         remaining_files = self.get_request_files(request)
+
+        if continuation_id and prompt_file_supplied and inline_prompt_was_empty:
+            self._record_continuation_user_turn(continuation_id, request.prompt or "", remaining_files)
 
         job = _CLinkJob(
             job_id=str(uuid.uuid4()),
@@ -668,13 +682,28 @@ class CLinkTool(SimpleTool):
             prompt_file_supplied = any(
                 Path(file_path).name == "prompt.txt" for file_path in self.get_request_files(request)
             )
+            # A continuation call arrives with the reconstructed thread history embedded in
+            # ``prompt``; resolving prompt.txt must splice the file body in rather than throw
+            # that history away.
+            reconstructed_prompt = request.prompt or ""
             user_content = self.handle_prompt_file_with_fallback(request).strip()
             # An inline prompt may be omitted when the caller supplies prompt.txt, so the
             # emptiness check happens after the file fallback had a chance to provide it.
             if not user_content:
                 self._raise_tool_error("clink requires a non-empty 'prompt' when no job_id is supplied.")
             if prompt_file_supplied:
+                cli_prompt = user_content
+                if "=== CONVERSATION HISTORY" in reconstructed_prompt:
+                    current_arguments = getattr(self, "_current_arguments", None) or {}
+                    cli_prompt = self._merge_prompt_file_into_history(
+                        reconstructed_prompt,
+                        user_content,
+                        raw_inline_prompt=current_arguments.get("_original_user_prompt"),
+                    )
+                # Keep ``request.prompt`` clean (the file body only): it is the user turn
+                # conversation memory must record, while the CLI receives the merged prompt.
                 request.prompt = user_content
+                user_content = cli_prompt
             # ``handle_prompt_file()`` reports updated files as ``None`` when prompt.txt was
             # the only file, leaving ``absolute_file_paths`` untouched; drop prompt.txt so
             # it is neither re-referenced below nor forwarded to the CLI.
@@ -699,6 +728,38 @@ class CLinkTool(SimpleTool):
             return "\n\n".join(sections)
         finally:
             self._active_system_prompt = ""
+
+    @staticmethod
+    def _merge_prompt_file_into_history(
+        reconstructed_prompt: str, file_body: str, *, raw_inline_prompt: str | None = None
+    ) -> str:
+        """Splice a prompt.txt body into an already reconstructed thread prompt.
+
+        ``reconstruct_thread_context()`` skips ``add_turn()`` for an empty inline prompt and
+        still appends ``=== NEW USER INPUT ===`` with an empty body, so the file has to
+        replace that section instead of overwriting the whole prompt.
+        """
+        marker = "=== NEW USER INPUT ===\n"
+        if marker not in reconstructed_prompt:
+            return f"{reconstructed_prompt}\n\n=== NEW USER INPUT ===\n{file_body}"
+
+        prefix, remainder = reconstructed_prompt.split(marker, 1)
+        inline = raw_inline_prompt or ""
+        if inline.strip() and remainder.startswith(inline):
+            # prompt.txt wins over the inline text that is already in the history block.
+            remainder = remainder[len(inline) :]
+        return f"{prefix}{marker}{file_body}{remainder}"
+
+    def _record_continuation_user_turn(self, continuation_id: str, content: str, files: list[str]) -> None:
+        """Persist a file-backed user turn that ``reconstruct_thread_context()`` skipped."""
+        if not content.strip():
+            return
+        try:
+            from utils.conversation_memory import add_turn
+
+            add_turn(continuation_id, "user", content, files=files)
+        except Exception:
+            logger.debug("Failed to record file-backed user turn for %s", continuation_id, exc_info=True)
 
     def get_request_prompt(self, request: CLinkRequest) -> str:
         """Return the inline prompt, or an empty string when only prompt.txt is used."""

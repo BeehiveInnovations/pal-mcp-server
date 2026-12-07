@@ -368,6 +368,73 @@ async def test_clink_cancel_job_survives_cancellation_of_the_cancel_call(monkeyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.no_mock_provider
+async def test_clink_continuation_with_prompt_file_preserves_history_and_records_turn(tmp_path, monkeypatch):
+    """A prompt.txt-backed continuation must keep thread history and record the user turn."""
+    from server import reconstruct_thread_context
+    from utils.conversation_memory import add_turn, create_thread, get_thread
+    from utils.model_context import ModelContext
+
+    thread_id = create_thread("clink", {"prompt": "First question"})
+    assert add_turn(thread_id, "user", "First question")
+    assert add_turn(thread_id, "assistant", "First answer")
+
+    prompt_file = tmp_path / "prompt.txt"
+    prompt_file.write_text("Follow-up from file", encoding="utf-8")
+
+    captured: dict = {}
+
+    async def fake_run(**kwargs):
+        captured.update(kwargs)
+        return AgentOutput(
+            parsed=ParsedCLIResponse(content="File-backed follow-up", metadata={"model_used": "gemini-2.5-pro"}),
+            sanitized_command=["gemini", "-o", "json"],
+            returncode=0,
+            stdout='{"response": "File-backed follow-up"}',
+            stderr="",
+            duration_seconds=0.1,
+            parser_name="gemini_json",
+            output_file_content=None,
+        )
+
+    class DummyAgent:
+        async def run(self, **kwargs):
+            return await fake_run(**kwargs)
+
+    monkeypatch.setattr("tools.clink.create_agent", lambda client: DummyAgent())
+
+    enhanced = await reconstruct_thread_context(
+        {
+            "continuation_id": thread_id,
+            "prompt": "",
+            "absolute_file_paths": [str(prompt_file)],
+            "cli_name": "gemini",
+            "role": "default",
+            "_model_context": ModelContext("gemini-2.5-flash"),
+        }
+    )
+    # server.py only records a user turn for a non-empty inline prompt, so this arrives empty.
+    assert enhanced["_original_user_prompt"] == ""
+
+    await CLinkTool().execute(enhanced)
+
+    sent_prompt = captured["prompt"]
+    assert "=== CONVERSATION HISTORY" in sent_prompt
+    assert "First question" in sent_prompt
+    assert "First answer" in sent_prompt
+    assert "=== NEW USER INPUT ===" in sent_prompt
+    assert "Follow-up from file" in sent_prompt
+    assert captured["files"] == []
+
+    turns = get_thread(thread_id).turns
+    recorded = [
+        index for index, turn in enumerate(turns) if turn.role == "user" and turn.content == "Follow-up from file"
+    ]
+    assert recorded, [(turn.role, turn.content) for turn in turns]
+    assert any(turn.role == "assistant" for turn in turns[recorded[-1] + 1 :])
+
+
+@pytest.mark.asyncio
 async def test_clink_tool_rejects_unknown_job_id():
     from tools.shared.exceptions import ToolExecutionError
 
