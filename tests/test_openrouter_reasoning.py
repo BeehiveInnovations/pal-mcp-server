@@ -70,19 +70,11 @@ def test_openrouter_thinking_mode_overrides_default_effort_including_max():
     provider = _DummyOpenRouterProvider(caps)
     provider._client.chat.completions.create.return_value = _make_completion_response()
 
-    provider.generate_content(
-        prompt="Solve", model_name="openai/gpt-5.2", thinking_mode="high"
-    )
-    assert provider._client.chat.completions.create.call_args.kwargs["extra_body"] == {
-        "reasoning": {"effort": "high"}
-    }
+    provider.generate_content(prompt="Solve", model_name="openai/gpt-5.2", thinking_mode="high")
+    assert provider._client.chat.completions.create.call_args.kwargs["extra_body"] == {"reasoning": {"effort": "high"}}
 
-    provider.generate_content(
-        prompt="Solve deeply", model_name="openai/gpt-5.2", thinking_mode="max"
-    )
-    assert provider._client.chat.completions.create.call_args.kwargs["extra_body"] == {
-        "reasoning": {"effort": "xhigh"}
-    }
+    provider.generate_content(prompt="Solve deeply", model_name="openai/gpt-5.2", thinking_mode="max")
+    assert provider._client.chat.completions.create.call_args.kwargs["extra_body"] == {"reasoning": {"effort": "xhigh"}}
 
 
 def test_openrouter_non_reasoning_model_omits_reasoning_extra_body():
@@ -95,9 +87,7 @@ def test_openrouter_non_reasoning_model_omits_reasoning_extra_body():
         supports_extended_thinking=False,
     )
     provider = _DummyOpenRouterProvider(caps)
-    provider._client.chat.completions.create.return_value = _make_completion_response(
-        model="openai/gpt-4o-mini"
-    )
+    provider._client.chat.completions.create.return_value = _make_completion_response(model="openai/gpt-4o-mini")
 
     resp = provider.generate_content(prompt="Hi", model_name="openai/gpt-4o-mini")
 
