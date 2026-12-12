@@ -73,7 +73,7 @@ Consult the JSON file for the full list, aliases, and capability flags. Add new 
 |-------|-------------------|------|
 | `local-llama`, `local` | `llama3.2` | Requires `CUSTOM_API_URL` configured |
 
-View the baseline OpenRouter catalogue in [`conf/openrouter_models.json`](conf/openrouter_models.json) and populate [`conf/custom_models.json`](conf/custom_models.json) with your local models.
+View the baseline OpenRouter catalogue in [`conf/openrouter_models.json`](../conf/openrouter_models.json) and populate [`conf/custom_models.json`](../conf/custom_models.json) with your local models.
 
 Native catalogues (`conf/openai_models.json`, `conf/gemini_models.json`, `conf/xai_models.json`, `conf/dial_models.json`) follow the same schema. Updating those files lets you:
 
