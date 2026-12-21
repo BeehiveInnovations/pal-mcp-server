@@ -186,7 +186,7 @@ cd pal-mcp-server
 }
 ```
 
-> **Security note:** For reproducible or shared setups, pin the Git URL to an explicit release tag or commit SHA (e.g. `git+[https://github.com/BeehiveInnovations/pal-mcp-server.git](https://github.com/BeehiveInnovations/pal-mcp-server.git)@<tag-or-sha>`) instead of pulling the moving default branch via `uvx`. Use restricted/scoped API keys where possible, and avoid committing plaintext keys such as `GEMINI_API_KEY` into project-level `.mcp.json` files (prefer local environment variables or an untracked `.env` file).
+> **Security note:** For reproducible or shared setups, pin the Git URL to an explicit release tag or commit SHA (e.g. `git+https://github.com/BeehiveInnovations/pal-mcp-server.git@<tag-or-sha>`) instead of pulling the moving default branch via `uvx`. Use restricted/scoped API keys where possible, and avoid committing plaintext keys such as `GEMINI_API_KEY` into project-level `.mcp.json` files (prefer exported environment variables, or an untracked `.env` file when using Option A's cloned installation; with `uvx`, a working-directory `.env` is not loaded automatically unless sourced/exported in the launcher).
 
 
 **3. Start Using!**
