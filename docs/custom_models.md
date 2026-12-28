@@ -185,6 +185,26 @@ CUSTOM_API_KEY=
 CUSTOM_MODEL_NAME=your-loaded-model
 ```
 
+**Hosted API ([Sidehop](https://sidehop.com/), open models including uncensored ones):**
+```bash
+CUSTOM_API_URL=https://api.sidehop.com/v1
+CUSTOM_API_KEY=your-sidehop-key  # From https://sidehop.com/dashboard/keys/
+CUSTOM_MODEL_NAME=deepseek-v4.1-flash-1214-uncensored
+```
+
+Add the models you want to `conf/custom_models.json`:
+```json
+{
+  "model_name": "deepseek-v4.1-flash-1214-uncensored",
+  "aliases": ["sidehop-uncensored"],
+  "context_window": 1000000,
+  "max_output_tokens": 16384,
+  "supports_json_mode": true,
+  "supports_function_calling": true,
+  "description": "DeepSeek V4.1 Flash 1214 Uncensored on Sidehop"
+}
+```
+
 ## Using Models
 
 **Using model aliases (from the registry files):**
